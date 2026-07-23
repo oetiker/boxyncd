@@ -8,7 +8,6 @@ pub const ALERT_FILENAME: &str = "00-BOXYNCD-ALERT.txt";
 
 /// Outcome of the vanished-root health check for a single root.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum RootGuard {
     /// Safe to sync this root.
     Ok,
@@ -24,7 +23,6 @@ pub enum RootGuard {
 ///
 /// A root that was synced before (`db_count > 0`) but now has no content is
 /// presumed vanished/unmounted and is suspended. Never auto-resumes.
-#[allow(dead_code)]
 pub fn evaluate_root_guard(db_count: u64, already_suspended: bool, has_content: bool) -> RootGuard {
     if already_suspended {
         return RootGuard::Suspend("root is suspended".to_string());

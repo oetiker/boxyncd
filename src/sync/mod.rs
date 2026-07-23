@@ -117,15 +117,47 @@ impl SyncEngine {
         Ok(outcome)
     }
 
-    /// Sync a single root: walk remote, walk local, reconcile, execute.
+    /// Sync a single root: guard health, walk remote, walk local, reconcile, execute.
     async fn sync_root(&self, root_index: i64) -> Result<SyncOutcome> {
         let root = &self.config.sync[root_index as usize];
         let base_path = &root.local_path;
 
-        // Ensure local root directory exists
-        tokio::fs::create_dir_all(base_path)
-            .await
-            .with_context(|| format!("Failed to create sync root: {}", base_path.display()))?;
+        // --- Vanished-root safety gate (runs BEFORE any create_dir_all) ---
+        let db_entries = state::get_all_for_root(&self.pool, root_index).await?;
+        let db_count = db_entries.len() as u64;
+        let already_suspended = state::is_suspended(&self.pool, root_index).await?;
+        let local_excludes = root.local_excludes();
+        let has_content = self.root_has_content(base_path, &local_excludes).await;
+
+        match reconciler::evaluate_root_guard(db_count, already_suspended, has_content) {
+            reconciler::RootGuard::Suspend(reason) => {
+                if !already_suspended {
+                    tracing::error!(
+                        root = %base_path.display(),
+                        tracked = db_count,
+                        reason = %reason,
+                        "SUSPENDING sync root: local folder vanished/empty — refusing to \
+                         propagate deletions to Box. Run `boxyncd resume` after restoring it."
+                    );
+                    state::suspend(&self.pool, root_index, &reason).await?;
+                }
+                // Write the breadcrumb once.
+                if !state::alert_written(&self.pool, root_index).await? {
+                    self.write_alert_files(root_index, db_count, &reason).await;
+                    state::mark_alert_written(&self.pool, root_index).await?;
+                }
+                return Ok(SyncOutcome::default());
+            }
+            reconciler::RootGuard::Ok => {}
+        }
+
+        // Ensure local root directory exists — ONLY on first-ever sync. Never
+        // recreate a vanished root that was synced before (guard handled that).
+        if db_count == 0 {
+            tokio::fs::create_dir_all(base_path)
+                .await
+                .with_context(|| format!("Failed to create sync root: {}", base_path.display()))?;
+        }
 
         // 1. Walk the remote tree
         tracing::debug!("walking remote tree");
@@ -134,8 +166,7 @@ impl SyncEngine {
             .await?;
         tracing::debug!(count = remote_tree.len(), "remote entries found");
 
-        // 2. Load DB baseline (needed before local walk for ctime optimisation)
-        let db_entries = state::get_all_for_root(&self.pool, root_index).await?;
+        // 2. DB baseline already loaded above.
         tracing::debug!(count = db_entries.len(), "DB entries loaded");
         let db_by_path: std::collections::HashMap<&str, &SyncEntry> = db_entries
             .iter()
@@ -144,7 +175,6 @@ impl SyncEngine {
 
         // 3. Walk the local tree (skips SHA1 for files unchanged since last sync)
         tracing::debug!("walking local tree");
-        let local_excludes = root.local_excludes();
         let local_tree = self
             .walk_local_tree(base_path, &local_excludes, &db_by_path)
             .await?;
@@ -1302,8 +1332,6 @@ impl SyncEngine {
     }
 
     /// Whether the given root has real local content (see `root_has_content_at`).
-    // TODO(vanished-root-guard): wired into the reconciler safety check in a later task.
-    #[allow(dead_code)]
     async fn root_has_content(&self, base_path: &Path, excludes: &[String]) -> bool {
         root_has_content_at(base_path, excludes).await
     }
@@ -1312,8 +1340,6 @@ impl SyncEngine {
     /// root (created if needed) and upload a copy to the Box folder root, so a
     /// user sees the alert whether they look at the filesystem or the Box UI.
     /// Written once per trip (guarded by the `alert_written` flag by the caller).
-    // wired in by the root-health gate (removed once consumed)
-    #[allow(dead_code)]
     async fn write_alert_files(&self, root_index: i64, tracked_count: u64, reason: &str) {
         let root = &self.config.sync[root_index as usize];
         let base_path = &root.local_path;
@@ -1549,5 +1575,27 @@ mod guard_tests {
             .await
             .unwrap();
         assert!(root_has_content_at(dir.path(), &[]).await);
+    }
+
+    use super::reconciler::{RootGuard, evaluate_root_guard};
+
+    #[tokio::test]
+    async fn synced_then_emptied_root_suspends() {
+        let dir = tempfile::tempdir().unwrap();
+        // Simulate: DB has 5 entries, root now empty.
+        let has_content = root_has_content_at(dir.path(), &[]).await;
+        let guard = evaluate_root_guard(5, false, has_content);
+        assert!(matches!(guard, RootGuard::Suspend(_)));
+    }
+
+    #[tokio::test]
+    async fn synced_root_with_file_is_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(dir.path().join("a.txt"), b"a")
+            .await
+            .unwrap();
+        let has_content = root_has_content_at(dir.path(), &[]).await;
+        let guard = evaluate_root_guard(5, false, has_content);
+        assert!(matches!(guard, RootGuard::Ok));
     }
 }
