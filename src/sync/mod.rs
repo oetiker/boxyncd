@@ -959,6 +959,35 @@ impl SyncEngine {
         let root = &self.config.sync[root_index as usize];
         let base_path = &root.local_path;
 
+        // --- Vanished-root safety gate: never propagate a targeted deletion
+        // when the whole root has vanished. First rm -rf event trips + suspends;
+        // subsequent events see the suspended flag and skip cheaply. ---
+        let already_suspended = state::is_suspended(&self.pool, root_index).await?;
+        if already_suspended {
+            tracing::debug!(root_index, "root suspended — skipping targeted change");
+            return Ok(SyncOutcome::default());
+        }
+        let db_count = state::get_all_for_root(&self.pool, root_index).await?.len() as u64;
+        let local_excludes = root.local_excludes();
+        let has_content = self.root_has_content(base_path, &local_excludes).await;
+        if let reconciler::RootGuard::Suspend(reason) =
+            reconciler::evaluate_root_guard(db_count, false, has_content)
+        {
+            tracing::error!(
+                root = %base_path.display(),
+                tracked = db_count,
+                reason = %reason,
+                "SUSPENDING sync root from targeted change: local folder vanished/empty. \
+                 Run `boxyncd resume` after restoring it."
+            );
+            state::suspend(&self.pool, root_index, &reason).await?;
+            if !state::alert_written(&self.pool, root_index).await? {
+                self.write_alert_files(root_index, db_count, &reason).await;
+                state::mark_alert_written(&self.pool, root_index).await?;
+            }
+            return Ok(SyncOutcome::default());
+        }
+
         tracing::info!(path = %relative_path, "targeted local sync");
 
         // 1. DB baseline
