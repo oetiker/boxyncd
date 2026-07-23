@@ -1300,6 +1300,13 @@ impl SyncEngine {
 
         Ok(outcome)
     }
+
+    /// Whether the given root has real local content (see `root_has_content_at`).
+    // TODO(vanished-root-guard): wired into the reconciler safety check in a later task.
+    #[allow(dead_code)]
+    async fn root_has_content(&self, base_path: &Path, excludes: &[String]) -> bool {
+        root_has_content_at(base_path, excludes).await
+    }
 }
 
 /// Check whether a file's inode is unchanged since the last sync by comparing
@@ -1343,6 +1350,28 @@ fn action_path(action: &SyncAction) -> Option<&str> {
         | SyncAction::RecordSynced { relative_path } => Some(relative_path),
         SyncAction::DeleteRemote { .. } | SyncAction::RemoveDbEntry { .. } => None,
     }
+}
+
+/// Shallow check: does `base_path` contain at least one direct child that is
+/// neither excluded nor the alert breadcrumb? Missing/unreadable dir => false.
+/// Deliberately non-recursive so it is cheap to call on every watcher event.
+async fn root_has_content_at(base_path: &Path, excludes: &[String]) -> bool {
+    let mut rd = match tokio::fs::read_dir(base_path).await {
+        Ok(rd) => rd,
+        Err(_) => return false, // missing or unreadable
+    };
+    while let Ok(Some(entry)) = rd.next_entry().await {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name == reconciler::ALERT_FILENAME {
+            continue;
+        }
+        if excludes.iter().any(|e| e.as_str() == name) {
+            continue;
+        }
+        return true;
+    }
+    false
 }
 
 /// List a single remote folder, returning its entries and subfolders to recurse into.
@@ -1405,4 +1434,51 @@ async fn list_remote_folder(
     }
 
     Ok((entries, subfolders))
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::reconciler::ALERT_FILENAME;
+    use super::root_has_content_at;
+
+    #[tokio::test]
+    async fn missing_dir_has_no_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("nope");
+        assert!(!root_has_content_at(&missing, &[]).await);
+    }
+
+    #[tokio::test]
+    async fn empty_dir_has_no_content() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!root_has_content_at(dir.path(), &[]).await);
+    }
+
+    #[tokio::test]
+    async fn alert_only_dir_has_no_content() {
+        let dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(dir.path().join(ALERT_FILENAME), b"x")
+            .await
+            .unwrap();
+        assert!(!root_has_content_at(dir.path(), &[]).await);
+    }
+
+    #[tokio::test]
+    async fn excluded_only_dir_has_no_content() {
+        let dir = tempfile::tempdir().unwrap();
+        tokio::fs::create_dir(dir.path().join(".git"))
+            .await
+            .unwrap();
+        let excludes = vec![".git".to_string()];
+        assert!(!root_has_content_at(dir.path(), &excludes).await);
+    }
+
+    #[tokio::test]
+    async fn real_file_has_content() {
+        let dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(dir.path().join("hello.txt"), b"hi")
+            .await
+            .unwrap();
+        assert!(root_has_content_at(dir.path(), &[]).await);
+    }
 }
