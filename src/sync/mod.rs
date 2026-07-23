@@ -1839,4 +1839,31 @@ mod guard_tests {
         let e = entry("gone.txt"); // not on disk
         assert!(locally_modified_files(dir.path(), &[e]).await.is_empty());
     }
+
+    use super::state;
+
+    async fn mem_pool() -> sqlx::SqlitePool {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        pool
+    }
+
+    #[tokio::test]
+    async fn suspend_then_clear_roundtrip() {
+        let pool = mem_pool().await;
+        // Simulate a tripped root.
+        state::suspend(&pool, 0, "local sync root is empty")
+            .await
+            .unwrap();
+        assert!(state::is_suspended(&pool, 0).await.unwrap());
+        // A subsequent guard call with content present must STILL be suspended
+        // (no auto-resume).
+        let g = evaluate_root_guard(5, true, true);
+        assert!(matches!(g, RootGuard::Suspend(_)));
+        // Explicit clear (what resume does) lifts it.
+        state::clear_suspension(&pool, 0).await.unwrap();
+        assert!(!state::is_suspended(&pool, 0).await.unwrap());
+        let g2 = evaluate_root_guard(5, false, true);
+        assert!(matches!(g2, RootGuard::Ok));
+    }
 }

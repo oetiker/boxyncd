@@ -75,6 +75,41 @@ boxyncd service log          # Tail service logs (journalctl -f)
 
 The `install` command generates a systemd unit file using the path of the current binary and writes it to `~/.config/systemd/user/boxyncd.service`. If lingering is not enabled for your user account, it will print a warning with the command to enable it.
 
+### Recovering a Suspended Sync Folder
+
+If a sync root's local folder disappears or is emptied while boxyncd still
+tracks files in it — for example the folder was deleted by mistake, or a
+disk/mount point isn't available — boxyncd refuses to treat that as "delete
+everything on Box". Instead it **suspends** that sync root:
+
+- Syncing pauses for that root only; other configured roots keep syncing normally.
+- A `00-BOXYNCD-ALERT.txt` breadcrumb is written both locally (once the folder
+  exists again) and to the Box folder, explaining what happened.
+- `boxyncd status` shows the root as `SUSPENDED (vanished local folder)`.
+
+Nothing on Box is ever deleted by the guard itself, and neither recovery
+command below can delete Box content — you always get to choose how to
+recover.
+
+To recover, restore the folder and run one of:
+
+```bash
+boxyncd resume              # after fully restoring the folder locally
+boxyncd resume --from-box   # re-download everything from Box instead
+```
+
+`boxyncd resume` is for when you've put every tracked file back locally
+(e.g. restored from a backup or trash). It's refused if any tracked file is
+still missing.
+
+`boxyncd resume --from-box` is for when the local copy is gone or incomplete
+and you'd rather boxyncd re-download it from Box. It's refused if a file that
+*is* present locally has been modified since the last sync, so you don't
+accidentally overwrite local edits — resolve those first, then retry.
+
+You can target a specific root by path or index (`boxyncd resume <path>`);
+omit it to resume all suspended roots at once.
+
 ## How Sync Works
 
 boxyncd uses a **three-way merge** algorithm:

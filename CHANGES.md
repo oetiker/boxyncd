@@ -4,6 +4,14 @@
 
 ### New
 
+- Vanished-root safety guard: if a sync root's local folder goes missing or empty
+  while boxyncd still tracks its contents (e.g. the folder was deleted or a disk
+  is unmounted), the root is **suspended** instead of propagating a mass delete
+  to Box. A `00-BOXYNCD-ALERT.txt` breadcrumb is written locally and to Box, and
+  syncing for that root pauses until you run `boxyncd resume` (after fully
+  restoring the folder) or `boxyncd resume --from-box` (re-download everything
+  from Box). Other roots are unaffected. Neither recovery mode ever deletes Box content.
+
 ### Changed
 
 - Raise minimum supported Rust version to 1.94 (required by `sqlx` 0.9)
