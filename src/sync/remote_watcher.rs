@@ -80,10 +80,10 @@ async fn long_poll_loop(
             // Check for legacy per-root positions and pick the earliest
             let mut earliest: Option<String> = None;
             for i in 0..box_folder_ids.len() {
-                if let Some(pos) = state::get_stream_position(&pool, i as i64).await? {
-                    if earliest.as_ref().is_none_or(|e| pos < *e) {
-                        earliest = Some(pos);
-                    }
+                if let Some(pos) = state::get_stream_position(&pool, i as i64).await?
+                    && earliest.as_ref().is_none_or(|e| pos < *e)
+                {
+                    earliest = Some(pos);
                 }
             }
 
@@ -228,10 +228,10 @@ async fn find_root_for_event(
     let source = event.source.as_ref()?;
 
     // 1. Look up the item's box_id in our DB
-    if let Some(box_id) = &source.id {
-        if let Ok(Some(root_index)) = state::find_root_by_box_id(pool, box_id).await {
-            return Some(root_index as usize);
-        }
+    if let Some(box_id) = &source.id
+        && let Ok(Some(root_index)) = state::find_root_by_box_id(pool, box_id).await
+    {
+        return Some(root_index as usize);
     }
 
     // 2. Check parent — direct match against configured root folder IDs,

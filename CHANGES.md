@@ -4,7 +4,20 @@
 
 ### New
 
+- Vanished-root safety guard: if a sync root's local folder goes missing or empty
+  while boxyncd still tracks its contents (e.g. the folder was deleted or a disk
+  is unmounted), the root is **suspended** instead of propagating a mass delete
+  to Box. A `00-BOXYNCD-ALERT.txt` breadcrumb is written locally and to Box, and
+  syncing for that root pauses until you run `boxyncd resume` (after fully
+  restoring the folder) or `boxyncd resume --from-box` (re-download everything
+  from Box). Other roots are unaffected. Neither recovery mode ever deletes Box content.
+
 ### Changed
+
+- Raise minimum supported Rust version to 1.94 (required by `sqlx` 0.9)
+- Upgrade dependencies to latest stable: `reqwest` 0.12 → 0.13, `sqlx` 0.8 → 0.9, `toml` 0.8 → 1, `rand` 0.9 → 0.10, `sha1` 0.10 → 0.11, `notify` 7 → 8, `notify-debouncer-mini` 0.5 → 0.7, plus semver-compatible updates across the lockfile
+- Switch the TLS crypto backend from `ring` to `rustls-graviola` (pure-Rust, formally-verified assembly — no C compiler needed for TLS). The Graviola provider is installed as the process-wide rustls default at startup
+- TLS trust anchors now come from the operating system's certificate store (via `rustls-platform-verifier`) instead of a bundled root set; hosts must have system CA certificates installed
 
 ### Fixed
 

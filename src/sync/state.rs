@@ -254,3 +254,141 @@ pub async fn set_stream_position(pool: &SqlitePool, root_index: i64, position: &
     .context("Failed to update stream position")?;
     Ok(())
 }
+
+/// A suspended sync root (its local folder vanished).
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct SuspendedRoot {
+    pub sync_root_index: i64,
+    pub reason: Option<String>,
+    pub suspended_at: Option<String>,
+}
+
+/// Whether a root is currently suspended.
+#[allow(dead_code)]
+pub async fn is_suspended(pool: &SqlitePool, root_index: i64) -> Result<bool> {
+    let row: Option<(i64,)> =
+        sqlx::query_as("SELECT suspended FROM sync_root_state WHERE sync_root_index = ?")
+            .bind(root_index)
+            .fetch_optional(pool)
+            .await
+            .context("Failed to query suspension state")?;
+    Ok(matches!(row, Some((1,))))
+}
+
+/// Mark a root suspended with a human-readable reason.
+#[allow(dead_code)]
+pub async fn suspend(pool: &SqlitePool, root_index: i64, reason: &str) -> Result<()> {
+    let now = chrono::Utc::now().to_rfc3339();
+    sqlx::query(
+        r#"INSERT INTO sync_root_state (sync_root_index, suspended, reason, suspended_at, alert_written)
+           VALUES (?, 1, ?, ?, 0)
+           ON CONFLICT(sync_root_index) DO UPDATE SET
+               suspended = 1,
+               reason = excluded.reason,
+               suspended_at = excluded.suspended_at"#,
+    )
+    .bind(root_index)
+    .bind(reason)
+    .bind(&now)
+    .execute(pool)
+    .await
+    .context("Failed to suspend root")?;
+    Ok(())
+}
+
+/// Record that the alert breadcrumb files have been written for a root.
+#[allow(dead_code)]
+pub async fn mark_alert_written(pool: &SqlitePool, root_index: i64) -> Result<()> {
+    sqlx::query("UPDATE sync_root_state SET alert_written = 1 WHERE sync_root_index = ?")
+        .bind(root_index)
+        .execute(pool)
+        .await
+        .context("Failed to set alert_written")?;
+    Ok(())
+}
+
+/// Whether the alert breadcrumb has already been written for a root.
+#[allow(dead_code)]
+pub async fn alert_written(pool: &SqlitePool, root_index: i64) -> Result<bool> {
+    let row: Option<(i64,)> =
+        sqlx::query_as("SELECT alert_written FROM sync_root_state WHERE sync_root_index = ?")
+            .bind(root_index)
+            .fetch_optional(pool)
+            .await
+            .context("Failed to query alert_written")?;
+    Ok(matches!(row, Some((1,))))
+}
+
+/// Clear a root's suspension state entirely.
+#[allow(dead_code)]
+pub async fn clear_suspension(pool: &SqlitePool, root_index: i64) -> Result<()> {
+    sqlx::query("DELETE FROM sync_root_state WHERE sync_root_index = ?")
+        .bind(root_index)
+        .execute(pool)
+        .await
+        .context("Failed to clear suspension")?;
+    Ok(())
+}
+
+/// List all currently-suspended roots.
+#[allow(dead_code)]
+pub async fn list_suspended(pool: &SqlitePool) -> Result<Vec<SuspendedRoot>> {
+    let rows = sqlx::query(
+        "SELECT sync_root_index, reason, suspended_at FROM sync_root_state WHERE suspended = 1",
+    )
+    .fetch_all(pool)
+    .await
+    .context("Failed to list suspended roots")?;
+    Ok(rows
+        .iter()
+        .map(|r| SuspendedRoot {
+            sync_root_index: r.get("sync_root_index"),
+            reason: r.get("reason"),
+            suspended_at: r.get("suspended_at"),
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn test_pool() -> SqlitePool {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        pool
+    }
+
+    #[tokio::test]
+    async fn suspend_and_query() {
+        let pool = test_pool().await;
+        assert!(!is_suspended(&pool, 0).await.unwrap());
+        suspend(&pool, 0, "root vanished").await.unwrap();
+        assert!(is_suspended(&pool, 0).await.unwrap());
+
+        let list = list_suspended(&pool).await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].sync_root_index, 0);
+        assert_eq!(list[0].reason.as_deref(), Some("root vanished"));
+        assert!(list[0].suspended_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn alert_written_flag() {
+        let pool = test_pool().await;
+        suspend(&pool, 1, "x").await.unwrap();
+        assert!(!alert_written(&pool, 1).await.unwrap());
+        mark_alert_written(&pool, 1).await.unwrap();
+        assert!(alert_written(&pool, 1).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn clear_suspension_removes_state() {
+        let pool = test_pool().await;
+        suspend(&pool, 2, "x").await.unwrap();
+        clear_suspension(&pool, 2).await.unwrap();
+        assert!(!is_suspended(&pool, 2).await.unwrap());
+        assert!(list_suspended(&pool).await.unwrap().is_empty());
+    }
+}

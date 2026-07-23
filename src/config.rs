@@ -134,12 +134,12 @@ impl SyncRoot {
     /// including the trash directory if it sits inside the sync tree.
     pub fn local_excludes(&self) -> Vec<String> {
         let mut excludes = self.exclude.clone();
-        if let Some(resolved) = self.resolved_remote_trash_path() {
-            if let Ok(rel) = resolved.strip_prefix(&self.local_path) {
-                let rel_str = rel.to_string_lossy();
-                excludes.push(rel_str.to_string());
-                excludes.push(format!("{rel_str}/**"));
-            }
+        if let Some(resolved) = self.resolved_remote_trash_path()
+            && let Ok(rel) = resolved.strip_prefix(&self.local_path)
+        {
+            let rel_str = rel.to_string_lossy();
+            excludes.push(rel_str.to_string());
+            excludes.push(format!("{rel_str}/**"));
         }
         excludes
     }

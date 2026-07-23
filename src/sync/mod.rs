@@ -36,6 +36,34 @@ impl SyncOutcome {
     }
 }
 
+/// Result of resuming a suspended root.
+#[derive(Debug)]
+pub enum ResumeOutcome {
+    /// Suspension cleared; normal sync may proceed.
+    Resumed,
+    /// Refused: this many tracked paths are still missing locally.
+    RefusedMissing(usize),
+}
+
+/// Unified CLI-facing resume result across Mode A and Mode B.
+#[derive(Debug)]
+pub enum ResumeReport {
+    Resumed,
+    RefusedMissing(usize),
+    /// Refused: these tracked files exist locally but differ from the last
+    /// known baseline, so re-pulling from Box would silently overwrite them.
+    RefusedModified(Vec<String>),
+}
+
+impl From<ResumeOutcome> for ResumeReport {
+    fn from(o: ResumeOutcome) -> Self {
+        match o {
+            ResumeOutcome::Resumed => ResumeReport::Resumed,
+            ResumeOutcome::RefusedMissing(n) => ResumeReport::RefusedMissing(n),
+        }
+    }
+}
+
 /// The main sync engine that orchestrates full sync cycles.
 pub struct SyncEngine {
     pool: SqlitePool,
@@ -117,15 +145,47 @@ impl SyncEngine {
         Ok(outcome)
     }
 
-    /// Sync a single root: walk remote, walk local, reconcile, execute.
+    /// Sync a single root: guard health, walk remote, walk local, reconcile, execute.
     async fn sync_root(&self, root_index: i64) -> Result<SyncOutcome> {
         let root = &self.config.sync[root_index as usize];
         let base_path = &root.local_path;
 
-        // Ensure local root directory exists
-        tokio::fs::create_dir_all(base_path)
-            .await
-            .with_context(|| format!("Failed to create sync root: {}", base_path.display()))?;
+        // --- Vanished-root safety gate (runs BEFORE any create_dir_all) ---
+        let db_entries = state::get_all_for_root(&self.pool, root_index).await?;
+        let db_count = db_entries.len() as u64;
+        let already_suspended = state::is_suspended(&self.pool, root_index).await?;
+        let local_excludes = root.local_excludes();
+        let has_content = self.root_has_content(base_path, &local_excludes).await;
+
+        match reconciler::evaluate_root_guard(db_count, already_suspended, has_content) {
+            reconciler::RootGuard::Suspend(reason) => {
+                if !already_suspended {
+                    tracing::error!(
+                        root = %base_path.display(),
+                        tracked = db_count,
+                        reason = %reason,
+                        "SUSPENDING sync root: local folder vanished/empty — refusing to \
+                         propagate deletions to Box. Run `boxyncd resume` after restoring it."
+                    );
+                    state::suspend(&self.pool, root_index, &reason).await?;
+                }
+                // Write the breadcrumb once.
+                if !state::alert_written(&self.pool, root_index).await? {
+                    self.write_alert_files(root_index, db_count, &reason).await;
+                    state::mark_alert_written(&self.pool, root_index).await?;
+                }
+                return Ok(SyncOutcome::default());
+            }
+            reconciler::RootGuard::Ok => {}
+        }
+
+        // Ensure local root directory exists — ONLY on first-ever sync. Never
+        // recreate a vanished root that was synced before (guard handled that).
+        if db_count == 0 {
+            tokio::fs::create_dir_all(base_path)
+                .await
+                .with_context(|| format!("Failed to create sync root: {}", base_path.display()))?;
+        }
 
         // 1. Walk the remote tree
         tracing::debug!("walking remote tree");
@@ -134,8 +194,7 @@ impl SyncEngine {
             .await?;
         tracing::debug!(count = remote_tree.len(), "remote entries found");
 
-        // 2. Load DB baseline (needed before local walk for ctime optimisation)
-        let db_entries = state::get_all_for_root(&self.pool, root_index).await?;
+        // 2. DB baseline already loaded above.
         tracing::debug!(count = db_entries.len(), "DB entries loaded");
         let db_by_path: std::collections::HashMap<&str, &SyncEntry> = db_entries
             .iter()
@@ -144,7 +203,6 @@ impl SyncEngine {
 
         // 3. Walk the local tree (skips SHA1 for files unchanged since last sync)
         tracing::debug!("walking local tree");
-        let local_excludes = root.local_excludes();
         let local_tree = self
             .walk_local_tree(base_path, &local_excludes, &db_by_path)
             .await?;
@@ -802,8 +860,8 @@ impl SyncEngine {
                 let mut final_local_mtime = local.map(|l| l.modified_at.clone());
                 let mut final_remote_mtime = remote.and_then(|r| r.modified_at.clone());
 
-                if is_file {
-                    if let (Some(local_ts), Some(remote_ts)) = (
+                if is_file
+                    && let (Some(local_ts), Some(remote_ts)) = (
                         local.and_then(|l| {
                             chrono::DateTime::parse_from_rfc3339(&l.modified_at).ok()
                         }),
@@ -812,45 +870,44 @@ impl SyncEngine {
                                 .as_deref()
                                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                         }),
-                    ) {
-                        if remote_ts < local_ts {
-                            // Remote is older — pull it to local
-                            let full_path = base_path.join(relative_path);
-                            let ts_str = remote
-                                .and_then(|r| r.modified_at.clone())
-                                .unwrap_or_default();
-                            downloader::set_file_mtime(&full_path, &ts_str)?;
-                            // Re-read local mtime after adjustment
-                            let local_meta = tokio::fs::metadata(&full_path).await?;
-                            let dur = local_meta
-                                .modified()?
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap_or_default();
-                            final_local_mtime = Some(
-                                chrono::DateTime::from_timestamp(
-                                    dur.as_secs() as i64,
-                                    dur.subsec_nanos(),
-                                )
-                                .unwrap_or_default()
-                                .to_rfc3339(),
-                            );
+                    )
+                {
+                    if remote_ts < local_ts {
+                        // Remote is older — pull it to local
+                        let full_path = base_path.join(relative_path);
+                        let ts_str = remote
+                            .and_then(|r| r.modified_at.clone())
+                            .unwrap_or_default();
+                        downloader::set_file_mtime(&full_path, &ts_str)?;
+                        // Re-read local mtime after adjustment
+                        let local_meta = tokio::fs::metadata(&full_path).await?;
+                        let dur = local_meta
+                            .modified()?
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default();
+                        final_local_mtime = Some(
+                            chrono::DateTime::from_timestamp(
+                                dur.as_secs() as i64,
+                                dur.subsec_nanos(),
+                            )
+                            .unwrap_or_default()
+                            .to_rfc3339(),
+                        );
+                        tracing::debug!(
+                            path = %relative_path,
+                            "consolidated: set local mtime to older remote timestamp"
+                        );
+                    } else if local_ts < remote_ts {
+                        // Local is older — push it to Box
+                        if let Some(r) = remote {
+                            let ts_str = local.map(|l| l.modified_at.clone()).unwrap_or_default();
+                            self.client.update_file_info(&r.box_id, &ts_str).await?;
+                            final_remote_mtime = Some(ts_str);
+                            outcome.modified_remote = true;
                             tracing::debug!(
                                 path = %relative_path,
-                                "consolidated: set local mtime to older remote timestamp"
+                                "consolidated: set remote mtime to older local timestamp"
                             );
-                        } else if local_ts < remote_ts {
-                            // Local is older — push it to Box
-                            if let Some(r) = remote {
-                                let ts_str =
-                                    local.map(|l| l.modified_at.clone()).unwrap_or_default();
-                                self.client.update_file_info(&r.box_id, &ts_str).await?;
-                                final_remote_mtime = Some(ts_str);
-                                outcome.modified_remote = true;
-                                tracing::debug!(
-                                    path = %relative_path,
-                                    "consolidated: set remote mtime to older local timestamp"
-                                );
-                            }
                         }
                     }
                 }
@@ -929,6 +986,35 @@ impl SyncEngine {
     ) -> Result<SyncOutcome> {
         let root = &self.config.sync[root_index as usize];
         let base_path = &root.local_path;
+
+        // --- Vanished-root safety gate: never propagate a targeted deletion
+        // when the whole root has vanished. First rm -rf event trips + suspends;
+        // subsequent events see the suspended flag and skip cheaply. ---
+        let already_suspended = state::is_suspended(&self.pool, root_index).await?;
+        if already_suspended {
+            tracing::debug!(root_index, "root suspended — skipping targeted change");
+            return Ok(SyncOutcome::default());
+        }
+        let db_count = state::get_all_for_root(&self.pool, root_index).await?.len() as u64;
+        let local_excludes = root.local_excludes();
+        let has_content = self.root_has_content(base_path, &local_excludes).await;
+        if let reconciler::RootGuard::Suspend(reason) =
+            reconciler::evaluate_root_guard(db_count, false, has_content)
+        {
+            tracing::error!(
+                root = %base_path.display(),
+                tracked = db_count,
+                reason = %reason,
+                "SUSPENDING sync root from targeted change: local folder vanished/empty. \
+                 Run `boxyncd resume` after restoring it."
+            );
+            state::suspend(&self.pool, root_index, &reason).await?;
+            if !state::alert_written(&self.pool, root_index).await? {
+                self.write_alert_files(root_index, db_count, &reason).await;
+                state::mark_alert_written(&self.pool, root_index).await?;
+            }
+            return Ok(SyncOutcome::default());
+        }
 
         tracing::info!(path = %relative_path, "targeted local sync");
 
@@ -1301,6 +1387,154 @@ impl SyncEngine {
 
         Ok(outcome)
     }
+
+    /// Whether the given root has real local content (see `root_has_content_at`).
+    async fn root_has_content(&self, base_path: &Path, excludes: &[String]) -> bool {
+        root_has_content_at(base_path, excludes).await
+    }
+
+    /// Best-effort: write the `00-BOXYNCD-ALERT.txt` breadcrumb into the local
+    /// root (created if needed) and upload a copy to the Box folder root, so a
+    /// user sees the alert whether they look at the filesystem or the Box UI.
+    /// Written once per trip (guarded by the `alert_written` flag by the caller).
+    async fn write_alert_files(&self, root_index: i64, tracked_count: u64, reason: &str) {
+        let root = &self.config.sync[root_index as usize];
+        let base_path = &root.local_path;
+        let now = chrono::Utc::now().to_rfc3339();
+        let body = format!(
+            "============================================================\n\
+             \x20 BOXYNCD SAFETY ALERT — SYNC PAUSED FOR THIS FOLDER\n\
+             ============================================================\n\
+             boxyncd found the local sync folder\n\n\
+             \x20   {path}\n\n\
+             missing or empty, though it should hold {count} entries tracked\n\
+             on Box.com. To protect your data, syncing for THIS folder is\n\
+             PAUSED, so no further deletions will be sent to Box.\n\n\
+             LIKELY CAUSE\n\
+             \x20 * the folder was deleted / moved / renamed, or\n\
+             \x20 * a disk or network mount is not mounted.\n\n\
+             HOW TO FIX\n\
+             \x20 A) Restore the folder so it contains ALL its files, then:\n\
+             \x20        boxyncd resume\n\
+             \x20    (refused unless every file boxyncd tracks is present.)\n\n\
+             \x20 B) If the local copy is gone or incomplete and you want Box\n\
+             \x20    to restore what's missing:\n\
+             \x20        boxyncd resume --from-box\n\
+             \x20    (re-downloads missing files from Box, keeps any extra\n\
+             \x20     local files; refused if a present file has local edits.)\n\n\
+             Neither recovery option above deletes anything on Box.\n\
+             Reason: {reason}\n\
+             Paused at {now}.\n\
+             ============================================================\n",
+            path = base_path.display(),
+            count = tracked_count,
+            reason = reason,
+            now = now,
+        );
+
+        // Local copy (best-effort). Create the root dir if it is missing so the
+        // breadcrumb is visible where the user looks.
+        if let Err(e) = tokio::fs::create_dir_all(base_path).await {
+            tracing::warn!(error = %e, "could not create root dir for alert file");
+        }
+        let local_alert = base_path.join(reconciler::ALERT_FILENAME);
+        if let Err(e) = tokio::fs::write(&local_alert, body.as_bytes()).await {
+            tracing::warn!(error = %e, path = %local_alert.display(), "could not write local alert file");
+        }
+
+        // Box copy (best-effort). Upload the same file to the Box folder root.
+        if local_alert.exists() {
+            match self
+                .client
+                .upload_file(
+                    &local_alert,
+                    &root.box_folder_id,
+                    reconciler::ALERT_FILENAME,
+                    None,
+                )
+                .await
+            {
+                Ok(_) => tracing::info!("uploaded alert breadcrumb to Box"),
+                Err(e) => tracing::warn!(error = %e, "could not upload alert file to Box"),
+            }
+        }
+    }
+
+    /// Best-effort removal of the alert breadcrumb from the Box folder root.
+    async fn delete_box_alert(&self, root_index: i64) {
+        let root = &self.config.sync[root_index as usize];
+        match self.client.list_folder_items(&root.box_folder_id).await {
+            Ok(items) => {
+                for it in items {
+                    if it.name == reconciler::ALERT_FILENAME
+                        && let Err(e) = self.client.delete_file(&it.id, None).await
+                    {
+                        tracing::warn!(error = %e, "could not delete Box alert file");
+                    }
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "could not list Box folder to remove alert"),
+        }
+    }
+
+    /// Mode A resume: require the local folder to contain every tracked entry.
+    /// On success, delete both alert files and clear suspension.
+    pub async fn resume_root(&self, root_index: i64) -> Result<ResumeOutcome> {
+        let root = &self.config.sync[root_index as usize];
+        let base_path = &root.local_path;
+        let entries = state::get_all_for_root(&self.pool, root_index).await?;
+        let missing = missing_tracked_paths(base_path, &entries).await;
+        if !missing.is_empty() {
+            return Ok(ResumeOutcome::RefusedMissing(missing.len()));
+        }
+        // Clean up breadcrumbs, then clear suspension.
+        let local_alert = base_path.join(reconciler::ALERT_FILENAME);
+        let _ = tokio::fs::remove_file(&local_alert).await;
+        self.delete_box_alert(root_index).await;
+        state::clear_suspension(&self.pool, root_index).await?;
+        Ok(ResumeOutcome::Resumed)
+    }
+
+    /// Mode B resume: re-download from Box. Refuses if any present tracked file
+    /// has local edits. Otherwise deletes alert files, resets the baseline
+    /// (sync_entries + stream_position), clears suspension, and re-syncs — which
+    /// (with an empty baseline) can only Download/Upload, never DeleteRemote.
+    pub async fn resume_root_from_box(&self, root_index: i64) -> Result<ResumeReport> {
+        let root = &self.config.sync[root_index as usize];
+        let base_path = &root.local_path;
+        let entries = state::get_all_for_root(&self.pool, root_index).await?;
+
+        let modified = locally_modified_files(base_path, &entries).await;
+        if !modified.is_empty() {
+            return Ok(ResumeReport::RefusedModified(modified));
+        }
+
+        // Delete the Box alert first so it is not pulled back down as content.
+        self.delete_box_alert(root_index).await;
+        let local_alert = base_path.join(reconciler::ALERT_FILENAME);
+        let _ = tokio::fs::remove_file(&local_alert).await;
+
+        // Reset the baseline: drop tracked entries + stream position for this root.
+        sqlx::query("DELETE FROM sync_entries WHERE sync_root_index = ?")
+            .bind(root_index)
+            .execute(&self.pool)
+            .await
+            .context("Failed to reset sync_entries for --from-box")?;
+        sqlx::query("DELETE FROM stream_positions WHERE sync_root_index = ?")
+            .bind(root_index)
+            .execute(&self.pool)
+            .await
+            .context("Failed to reset stream_position for --from-box")?;
+
+        // Clear suspension; the next sync sees db_count == 0 (initial pull).
+        state::clear_suspension(&self.pool, root_index).await?;
+        Ok(ResumeReport::Resumed)
+    }
+
+    /// Public wrapper to sync a single root by index (used after resume).
+    pub async fn sync_one_root(&self, root_index: i64) -> Result<SyncOutcome> {
+        self.sync_root(root_index).await
+    }
 }
 
 /// Check whether a file's inode is unchanged since the last sync by comparing
@@ -1344,6 +1578,68 @@ fn action_path(action: &SyncAction) -> Option<&str> {
         | SyncAction::RecordSynced { relative_path } => Some(relative_path),
         SyncAction::DeleteRemote { .. } | SyncAction::RemoveDbEntry { .. } => None,
     }
+}
+
+/// Shallow check: does `base_path` contain at least one direct child that is
+/// neither excluded nor the alert breadcrumb? Missing/unreadable dir => false.
+/// Deliberately non-recursive so it is cheap to call on every watcher event.
+async fn root_has_content_at(base_path: &Path, excludes: &[String]) -> bool {
+    let mut rd = match tokio::fs::read_dir(base_path).await {
+        Ok(rd) => rd,
+        Err(_) => return false, // missing or unreadable
+    };
+    while let Ok(Some(entry)) = rd.next_entry().await {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name == reconciler::ALERT_FILENAME {
+            continue;
+        }
+        if excludes.iter().any(|e| e.as_str() == name) {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+/// Tracked relative paths that are absent on local disk (files and folders).
+async fn missing_tracked_paths(base_path: &Path, entries: &[SyncEntry]) -> Vec<String> {
+    let mut missing = Vec::new();
+    for e in entries {
+        let p = base_path.join(&e.relative_path);
+        if tokio::fs::symlink_metadata(&p).await.is_err() {
+            missing.push(e.relative_path.clone());
+        }
+    }
+    missing.sort();
+    missing
+}
+
+/// Tracked FILES that exist locally but whose content differs from the baseline
+/// `local_sha1`. Missing files and folders are ignored.
+async fn locally_modified_files(base_path: &Path, entries: &[SyncEntry]) -> Vec<String> {
+    let mut modified = Vec::new();
+    for e in entries {
+        if e.entry_type != "file" {
+            continue;
+        }
+        let Some(baseline) = e.local_sha1.as_deref() else {
+            continue;
+        };
+        let p = base_path.join(&e.relative_path);
+        if tokio::fs::symlink_metadata(&p).await.is_err() {
+            continue; // missing => not a modification (will be re-pulled)
+        }
+        match crate::util::hash::compute_sha1(&p).await {
+            Ok(sha) if sha != baseline => modified.push(e.relative_path.clone()),
+            Ok(_) => {}
+            // Present but unreadable: treat as modified so `--from-box` refuses
+            // rather than silently overwriting a file we couldn't verify.
+            Err(_) => modified.push(e.relative_path.clone()),
+        }
+    }
+    modified.sort();
+    modified
 }
 
 /// List a single remote folder, returning its entries and subfolders to recurse into.
@@ -1406,4 +1702,185 @@ async fn list_remote_folder(
     }
 
     Ok((entries, subfolders))
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::reconciler::ALERT_FILENAME;
+    use super::root_has_content_at;
+
+    #[tokio::test]
+    async fn missing_dir_has_no_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("nope");
+        assert!(!root_has_content_at(&missing, &[]).await);
+    }
+
+    #[tokio::test]
+    async fn empty_dir_has_no_content() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!root_has_content_at(dir.path(), &[]).await);
+    }
+
+    #[tokio::test]
+    async fn alert_only_dir_has_no_content() {
+        let dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(dir.path().join(ALERT_FILENAME), b"x")
+            .await
+            .unwrap();
+        assert!(!root_has_content_at(dir.path(), &[]).await);
+    }
+
+    #[tokio::test]
+    async fn excluded_only_dir_has_no_content() {
+        let dir = tempfile::tempdir().unwrap();
+        tokio::fs::create_dir(dir.path().join(".git"))
+            .await
+            .unwrap();
+        let excludes = vec![".git".to_string()];
+        assert!(!root_has_content_at(dir.path(), &excludes).await);
+    }
+
+    #[tokio::test]
+    async fn real_file_has_content() {
+        let dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(dir.path().join("hello.txt"), b"hi")
+            .await
+            .unwrap();
+        assert!(root_has_content_at(dir.path(), &[]).await);
+    }
+
+    use super::reconciler::{RootGuard, evaluate_root_guard};
+
+    #[tokio::test]
+    async fn synced_then_emptied_root_suspends() {
+        let dir = tempfile::tempdir().unwrap();
+        // Simulate: DB has 5 entries, root now empty.
+        let has_content = root_has_content_at(dir.path(), &[]).await;
+        let guard = evaluate_root_guard(5, false, has_content);
+        assert!(matches!(guard, RootGuard::Suspend(_)));
+    }
+
+    #[tokio::test]
+    async fn synced_root_with_file_is_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(dir.path().join("a.txt"), b"a")
+            .await
+            .unwrap();
+        let has_content = root_has_content_at(dir.path(), &[]).await;
+        let guard = evaluate_root_guard(5, false, has_content);
+        assert!(matches!(guard, RootGuard::Ok));
+    }
+
+    use super::missing_tracked_paths;
+    use super::state::SyncEntry;
+
+    fn entry(path: &str) -> SyncEntry {
+        SyncEntry {
+            id: 0,
+            sync_root_index: 0,
+            box_id: Some("b".into()),
+            box_parent_id: None,
+            entry_type: "file".into(),
+            relative_path: path.into(),
+            local_sha1: Some("x".into()),
+            remote_sha1: Some("x".into()),
+            remote_etag: None,
+            remote_version_id: None,
+            remote_modified_at: None,
+            local_modified_at: None,
+            local_size: Some(1),
+            sync_status: "synced".into(),
+            last_sync_at: None,
+            last_error: None,
+            retry_count: 0,
+            trashed_at: None,
+            trash_path: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_paths_detected() {
+        let dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(dir.path().join("a.txt"), b"a")
+            .await
+            .unwrap();
+        let entries = vec![entry("a.txt"), entry("b.txt")];
+        let missing = missing_tracked_paths(dir.path(), &entries).await;
+        assert_eq!(missing, vec!["b.txt".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn no_missing_when_all_present() {
+        let dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(dir.path().join("a.txt"), b"a")
+            .await
+            .unwrap();
+        let entries = vec![entry("a.txt")];
+        assert!(missing_tracked_paths(dir.path(), &entries).await.is_empty());
+    }
+
+    use super::locally_modified_files;
+
+    #[tokio::test]
+    async fn modified_present_file_detected() {
+        let dir = tempfile::tempdir().unwrap();
+        // File exists locally with content whose sha1 differs from baseline.
+        tokio::fs::write(dir.path().join("a.txt"), b"CHANGED")
+            .await
+            .unwrap();
+        let mut e = entry("a.txt");
+        e.local_sha1 = Some("0000000000000000000000000000000000000000".into());
+        let modified = locally_modified_files(dir.path(), &[e]).await;
+        assert_eq!(modified, vec!["a.txt".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn missing_file_is_not_modified() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = entry("gone.txt"); // not on disk
+        assert!(locally_modified_files(dir.path(), &[e]).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unreadable_present_file_is_reported_modified() {
+        let dir = tempfile::tempdir().unwrap();
+        // Tracked path exists on disk but as a directory, so `compute_sha1`
+        // fails to read it (EISDIR on Linux). This must be treated as
+        // MODIFIED, not silently skipped, so `resume --from-box` refuses
+        // rather than overwriting a file we couldn't verify.
+        tokio::fs::create_dir(dir.path().join("a.txt"))
+            .await
+            .unwrap();
+        let e = entry("a.txt");
+        let modified = locally_modified_files(dir.path(), &[e]).await;
+        assert_eq!(modified, vec!["a.txt".to_string()]);
+    }
+
+    use super::state;
+
+    async fn mem_pool() -> sqlx::SqlitePool {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        pool
+    }
+
+    #[tokio::test]
+    async fn suspend_then_clear_roundtrip() {
+        let pool = mem_pool().await;
+        // Simulate a tripped root.
+        state::suspend(&pool, 0, "local sync root is empty")
+            .await
+            .unwrap();
+        assert!(state::is_suspended(&pool, 0).await.unwrap());
+        // A subsequent guard call with content present must STILL be suspended
+        // (no auto-resume).
+        let g = evaluate_root_guard(5, true, true);
+        assert!(matches!(g, RootGuard::Suspend(_)));
+        // Explicit clear (what resume does) lifts it.
+        state::clear_suspension(&pool, 0).await.unwrap();
+        assert!(!state::is_suspended(&pool, 0).await.unwrap());
+        let g2 = evaluate_root_guard(5, false, true);
+        assert!(matches!(g2, RootGuard::Ok));
+    }
 }

@@ -2,6 +2,47 @@ use std::collections::{BTreeMap, HashSet};
 
 use super::state::SyncEntry;
 
+/// Name of the breadcrumb file boxyncd writes when a root is suspended.
+/// Treated as an implicit exclude so it never syncs and never counts as content.
+pub const ALERT_FILENAME: &str = "00-BOXYNCD-ALERT.txt";
+
+/// Outcome of the vanished-root health check for a single root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RootGuard {
+    /// Safe to sync this root.
+    Ok,
+    /// Do not sync; suspend with this reason.
+    Suspend(String),
+}
+
+/// Decide whether a root is safe to sync.
+///
+/// - `db_count`: number of tracked sync entries for the root.
+/// - `already_suspended`: whether the root is already marked suspended.
+/// - `has_content`: whether the local root has ≥1 non-excluded, non-alert child.
+///
+/// A root that was synced before (`db_count > 0`) but now has no content is
+/// presumed vanished/unmounted and is suspended. Never auto-resumes.
+pub fn evaluate_root_guard(db_count: u64, already_suspended: bool, has_content: bool) -> RootGuard {
+    if already_suspended {
+        return RootGuard::Suspend("root is suspended".to_string());
+    }
+    if db_count == 0 {
+        return RootGuard::Ok; // never synced: allow initial create + pull
+    }
+    if !has_content {
+        return RootGuard::Suspend(format!(
+            "local sync root is empty or missing while {db_count} entries are tracked on Box"
+        ));
+    }
+    RootGuard::Ok
+}
+
+/// True if the final path component is the alert breadcrumb file.
+fn is_alert_path(path: &str) -> bool {
+    path.rsplit('/').next() == Some(ALERT_FILENAME)
+}
+
 /// Snapshot of a locally-observed file or directory.
 #[derive(Debug, Clone)]
 pub struct LocalEntry {
@@ -112,6 +153,9 @@ pub fn reconcile(
     let mut actions = Vec::new();
 
     for path in sorted_paths {
+        if is_alert_path(path) {
+            continue;
+        }
         let local = local_map.get(path).copied();
         let remote = remote_map.get(path).copied();
         let db = db_map.get(path).copied();
@@ -481,5 +525,50 @@ mod tests {
             &actions[0],
             SyncAction::RemoveDbEntry { entry_id: 1 }
         ));
+    }
+
+    #[test]
+    fn guard_never_synced_is_ok() {
+        assert!(matches!(
+            evaluate_root_guard(0, false, false),
+            RootGuard::Ok
+        ));
+        assert!(matches!(evaluate_root_guard(0, false, true), RootGuard::Ok));
+    }
+
+    #[test]
+    fn guard_synced_with_content_is_ok() {
+        assert!(matches!(
+            evaluate_root_guard(10, false, true),
+            RootGuard::Ok
+        ));
+    }
+
+    #[test]
+    fn guard_synced_without_content_suspends() {
+        assert!(matches!(
+            evaluate_root_guard(10, false, false),
+            RootGuard::Suspend(_)
+        ));
+    }
+
+    #[test]
+    fn guard_already_suspended_stays_suspended() {
+        // Even with content present, an already-suspended root does not self-heal.
+        assert!(matches!(
+            evaluate_root_guard(10, true, true),
+            RootGuard::Suspend(_)
+        ));
+    }
+
+    #[test]
+    fn reconcile_ignores_alert_file() {
+        // Local has only the alert file; DB/remote empty. No action for it.
+        let local = vec![local_file(ALERT_FILENAME, "zzz")];
+        let actions = reconcile(&local, &[], &[]);
+        assert!(
+            actions.is_empty(),
+            "alert file must be ignored, got: {actions:?}"
+        );
     }
 }
