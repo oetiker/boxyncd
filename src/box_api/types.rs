@@ -223,6 +223,9 @@ pub struct EventStream {
 }
 
 /// Deserialize a value that may be a JSON string or a JSON number into a String.
+// Used via `#[serde(deserialize_with = "string_or_number")]`; the string
+// reference in that attribute is not seen by rustc's dead-code analysis.
+#[allow(dead_code)]
 fn string_or_number<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: serde::Deserializer<'de>,

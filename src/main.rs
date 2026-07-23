@@ -133,10 +133,10 @@ async fn check_local_change(
     let base_path = &root.local_path;
 
     // Ignore changes inside the trash directory
-    if let Some(resolved) = root.resolved_remote_trash_path() {
-        if change.path.starts_with(&resolved) {
-            return None;
-        }
+    if let Some(resolved) = root.resolved_remote_trash_path()
+        && change.path.starts_with(&resolved)
+    {
+        return None;
     }
 
     let relative = match change.path.strip_prefix(base_path) {
@@ -194,6 +194,13 @@ async fn trash_cleanup(pool: &sqlx::SqlitePool, cfg: &config::Config) {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     init_tracing(cli.verbose);
+
+    // Install the Graviola crypto provider as the process-wide default for
+    // rustls (reqwest is built with `rustls-no-provider`). Graviola is pure
+    // Rust with formally-verified assembly — no C toolchain required.
+    rustls_graviola::default_provider()
+        .install_default()
+        .expect("failed to install rustls crypto provider");
 
     // Service commands don't need config
     if let Command::Service { action } = cli.command {

@@ -802,8 +802,8 @@ impl SyncEngine {
                 let mut final_local_mtime = local.map(|l| l.modified_at.clone());
                 let mut final_remote_mtime = remote.and_then(|r| r.modified_at.clone());
 
-                if is_file {
-                    if let (Some(local_ts), Some(remote_ts)) = (
+                if is_file
+                    && let (Some(local_ts), Some(remote_ts)) = (
                         local.and_then(|l| {
                             chrono::DateTime::parse_from_rfc3339(&l.modified_at).ok()
                         }),
@@ -812,45 +812,44 @@ impl SyncEngine {
                                 .as_deref()
                                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                         }),
-                    ) {
-                        if remote_ts < local_ts {
-                            // Remote is older — pull it to local
-                            let full_path = base_path.join(relative_path);
-                            let ts_str = remote
-                                .and_then(|r| r.modified_at.clone())
-                                .unwrap_or_default();
-                            downloader::set_file_mtime(&full_path, &ts_str)?;
-                            // Re-read local mtime after adjustment
-                            let local_meta = tokio::fs::metadata(&full_path).await?;
-                            let dur = local_meta
-                                .modified()?
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap_or_default();
-                            final_local_mtime = Some(
-                                chrono::DateTime::from_timestamp(
-                                    dur.as_secs() as i64,
-                                    dur.subsec_nanos(),
-                                )
-                                .unwrap_or_default()
-                                .to_rfc3339(),
-                            );
+                    )
+                {
+                    if remote_ts < local_ts {
+                        // Remote is older — pull it to local
+                        let full_path = base_path.join(relative_path);
+                        let ts_str = remote
+                            .and_then(|r| r.modified_at.clone())
+                            .unwrap_or_default();
+                        downloader::set_file_mtime(&full_path, &ts_str)?;
+                        // Re-read local mtime after adjustment
+                        let local_meta = tokio::fs::metadata(&full_path).await?;
+                        let dur = local_meta
+                            .modified()?
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default();
+                        final_local_mtime = Some(
+                            chrono::DateTime::from_timestamp(
+                                dur.as_secs() as i64,
+                                dur.subsec_nanos(),
+                            )
+                            .unwrap_or_default()
+                            .to_rfc3339(),
+                        );
+                        tracing::debug!(
+                            path = %relative_path,
+                            "consolidated: set local mtime to older remote timestamp"
+                        );
+                    } else if local_ts < remote_ts {
+                        // Local is older — push it to Box
+                        if let Some(r) = remote {
+                            let ts_str = local.map(|l| l.modified_at.clone()).unwrap_or_default();
+                            self.client.update_file_info(&r.box_id, &ts_str).await?;
+                            final_remote_mtime = Some(ts_str);
+                            outcome.modified_remote = true;
                             tracing::debug!(
                                 path = %relative_path,
-                                "consolidated: set local mtime to older remote timestamp"
+                                "consolidated: set remote mtime to older local timestamp"
                             );
-                        } else if local_ts < remote_ts {
-                            // Local is older — push it to Box
-                            if let Some(r) = remote {
-                                let ts_str =
-                                    local.map(|l| l.modified_at.clone()).unwrap_or_default();
-                                self.client.update_file_info(&r.box_id, &ts_str).await?;
-                                final_remote_mtime = Some(ts_str);
-                                outcome.modified_remote = true;
-                                tracing::debug!(
-                                    path = %relative_path,
-                                    "consolidated: set remote mtime to older local timestamp"
-                                );
-                            }
                         }
                     }
                 }

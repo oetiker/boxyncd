@@ -6,6 +6,11 @@
 
 ### Changed
 
+- Raise minimum supported Rust version to 1.94 (required by `sqlx` 0.9)
+- Upgrade dependencies to latest stable: `reqwest` 0.12 → 0.13, `sqlx` 0.8 → 0.9, `toml` 0.8 → 1, `rand` 0.9 → 0.10, `sha1` 0.10 → 0.11, `notify` 7 → 8, `notify-debouncer-mini` 0.5 → 0.7, plus semver-compatible updates across the lockfile
+- Switch the TLS crypto backend from `ring` to `rustls-graviola` (pure-Rust, formally-verified assembly — no C compiler needed for TLS). The Graviola provider is installed as the process-wide rustls default at startup
+- TLS trust anchors now come from the operating system's certificate store (via `rustls-platform-verifier`) instead of a bundled root set; hosts must have system CA certificates installed
+
 ### Fixed
 
 ## 0.7.1 - 2026-02-20
