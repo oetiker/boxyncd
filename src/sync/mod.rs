@@ -1307,6 +1307,75 @@ impl SyncEngine {
     async fn root_has_content(&self, base_path: &Path, excludes: &[String]) -> bool {
         root_has_content_at(base_path, excludes).await
     }
+
+    /// Best-effort: write the `00-BOXYNCD-ALERT.txt` breadcrumb into the local
+    /// root (created if needed) and upload a copy to the Box folder root, so a
+    /// user sees the alert whether they look at the filesystem or the Box UI.
+    /// Written once per trip (guarded by the `alert_written` flag by the caller).
+    // wired in by the root-health gate (removed once consumed)
+    #[allow(dead_code)]
+    async fn write_alert_files(&self, root_index: i64, tracked_count: u64, reason: &str) {
+        let root = &self.config.sync[root_index as usize];
+        let base_path = &root.local_path;
+        let now = chrono::Utc::now().to_rfc3339();
+        let body = format!(
+            "============================================================\n\
+             \x20 BOXYNCD SAFETY ALERT — SYNC PAUSED FOR THIS FOLDER\n\
+             ============================================================\n\
+             boxyncd found the local sync folder\n\n\
+             \x20   {path}\n\n\
+             missing or empty, though it should hold {count} entries tracked\n\
+             on Box.com. To protect your data, syncing for THIS folder is\n\
+             PAUSED. Nothing on Box has been deleted.\n\n\
+             LIKELY CAUSE\n\
+             \x20 * the folder was deleted / moved / renamed, or\n\
+             \x20 * a disk or network mount is not mounted.\n\n\
+             HOW TO FIX\n\
+             \x20 A) Restore the folder so it contains ALL its files, then:\n\
+             \x20        boxyncd resume\n\
+             \x20    (refused unless every file boxyncd tracks is present.)\n\n\
+             \x20 B) If the local copy is gone or incomplete and you want Box\n\
+             \x20    to restore what's missing:\n\
+             \x20        boxyncd resume --from-box\n\
+             \x20    (re-downloads missing files from Box, keeps any extra\n\
+             \x20     local files; refused if a present file has local edits.)\n\n\
+             Nothing on Box has been or will be deleted either way.\n\
+             Reason: {reason}\n\
+             Paused at {now}.\n\
+             ============================================================\n",
+            path = base_path.display(),
+            count = tracked_count,
+            reason = reason,
+            now = now,
+        );
+
+        // Local copy (best-effort). Create the root dir if it is missing so the
+        // breadcrumb is visible where the user looks.
+        if let Err(e) = tokio::fs::create_dir_all(base_path).await {
+            tracing::warn!(error = %e, "could not create root dir for alert file");
+        }
+        let local_alert = base_path.join(reconciler::ALERT_FILENAME);
+        if let Err(e) = tokio::fs::write(&local_alert, body.as_bytes()).await {
+            tracing::warn!(error = %e, path = %local_alert.display(), "could not write local alert file");
+        }
+
+        // Box copy (best-effort). Upload the same file to the Box folder root.
+        if local_alert.exists() {
+            match self
+                .client
+                .upload_file(
+                    &local_alert,
+                    &root.box_folder_id,
+                    reconciler::ALERT_FILENAME,
+                    None,
+                )
+                .await
+            {
+                Ok(_) => tracing::info!("uploaded alert breadcrumb to Box"),
+                Err(e) => tracing::warn!(error = %e, "could not upload alert file to Box"),
+            }
+        }
+    }
 }
 
 /// Check whether a file's inode is unchanged since the last sync by comparing
