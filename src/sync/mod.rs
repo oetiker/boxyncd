@@ -36,6 +36,35 @@ impl SyncOutcome {
     }
 }
 
+/// Result of resuming a suspended root.
+#[derive(Debug)]
+pub enum ResumeOutcome {
+    /// Suspension cleared; normal sync may proceed.
+    Resumed,
+    /// Refused: this many tracked paths are still missing locally.
+    RefusedMissing(usize),
+}
+
+/// Unified CLI-facing resume result across Mode A and Mode B.
+#[derive(Debug)]
+pub enum ResumeReport {
+    Resumed,
+    RefusedMissing(usize),
+    /// Constructed by Task 8's `resume_root_from_box`; matched here already
+    /// so the CLI handler is ready for it.
+    #[allow(dead_code)]
+    RefusedModified(Vec<String>),
+}
+
+impl From<ResumeOutcome> for ResumeReport {
+    fn from(o: ResumeOutcome) -> Self {
+        match o {
+            ResumeOutcome::Resumed => ResumeReport::Resumed,
+            ResumeOutcome::RefusedMissing(n) => ResumeReport::RefusedMissing(n),
+        }
+    }
+}
+
 /// The main sync engine that orchestrates full sync cycles.
 pub struct SyncEngine {
     pool: SqlitePool,
@@ -1431,6 +1460,53 @@ impl SyncEngine {
             }
         }
     }
+
+    /// Best-effort removal of the alert breadcrumb from the Box folder root.
+    async fn delete_box_alert(&self, root_index: i64) {
+        let root = &self.config.sync[root_index as usize];
+        match self.client.list_folder_items(&root.box_folder_id).await {
+            Ok(items) => {
+                for it in items {
+                    if it.name == reconciler::ALERT_FILENAME
+                        && let Err(e) = self.client.delete_file(&it.id, None).await
+                    {
+                        tracing::warn!(error = %e, "could not delete Box alert file");
+                    }
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "could not list Box folder to remove alert"),
+        }
+    }
+
+    /// Mode A resume: require the local folder to contain every tracked entry.
+    /// On success, delete both alert files and clear suspension.
+    pub async fn resume_root(&self, root_index: i64) -> Result<ResumeOutcome> {
+        let root = &self.config.sync[root_index as usize];
+        let base_path = &root.local_path;
+        let entries = state::get_all_for_root(&self.pool, root_index).await?;
+        let missing = missing_tracked_paths(base_path, &entries).await;
+        if !missing.is_empty() {
+            return Ok(ResumeOutcome::RefusedMissing(missing.len()));
+        }
+        // Clean up breadcrumbs, then clear suspension.
+        let local_alert = base_path.join(reconciler::ALERT_FILENAME);
+        let _ = tokio::fs::remove_file(&local_alert).await;
+        self.delete_box_alert(root_index).await;
+        state::clear_suspension(&self.pool, root_index).await?;
+        Ok(ResumeOutcome::Resumed)
+    }
+
+    /// TEMPORARY stub: Mode B (--from-box) resume. Replaced by Task 8's real
+    /// implementation, which re-downloads from Box instead of requiring the
+    /// local copy to be fully restored.
+    pub async fn resume_root_from_box(&self, _root_index: i64) -> Result<ResumeReport> {
+        anyhow::bail!("--from-box not yet implemented")
+    }
+
+    /// Public wrapper to sync a single root by index (used after resume).
+    pub async fn sync_one_root(&self, root_index: i64) -> Result<SyncOutcome> {
+        self.sync_root(root_index).await
+    }
 }
 
 /// Check whether a file's inode is unchanged since the last sync by comparing
@@ -1496,6 +1572,19 @@ async fn root_has_content_at(base_path: &Path, excludes: &[String]) -> bool {
         return true;
     }
     false
+}
+
+/// Tracked relative paths that are absent on local disk (files and folders).
+async fn missing_tracked_paths(base_path: &Path, entries: &[SyncEntry]) -> Vec<String> {
+    let mut missing = Vec::new();
+    for e in entries {
+        let p = base_path.join(&e.relative_path);
+        if tokio::fs::symlink_metadata(&p).await.is_err() {
+            missing.push(e.relative_path.clone());
+        }
+    }
+    missing.sort();
+    missing
 }
 
 /// List a single remote folder, returning its entries and subfolders to recurse into.
@@ -1626,5 +1715,53 @@ mod guard_tests {
         let has_content = root_has_content_at(dir.path(), &[]).await;
         let guard = evaluate_root_guard(5, false, has_content);
         assert!(matches!(guard, RootGuard::Ok));
+    }
+
+    use super::missing_tracked_paths;
+    use super::state::SyncEntry;
+
+    fn entry(path: &str) -> SyncEntry {
+        SyncEntry {
+            id: 0,
+            sync_root_index: 0,
+            box_id: Some("b".into()),
+            box_parent_id: None,
+            entry_type: "file".into(),
+            relative_path: path.into(),
+            local_sha1: Some("x".into()),
+            remote_sha1: Some("x".into()),
+            remote_etag: None,
+            remote_version_id: None,
+            remote_modified_at: None,
+            local_modified_at: None,
+            local_size: Some(1),
+            sync_status: "synced".into(),
+            last_sync_at: None,
+            last_error: None,
+            retry_count: 0,
+            trashed_at: None,
+            trash_path: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_paths_detected() {
+        let dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(dir.path().join("a.txt"), b"a")
+            .await
+            .unwrap();
+        let entries = vec![entry("a.txt"), entry("b.txt")];
+        let missing = missing_tracked_paths(dir.path(), &entries).await;
+        assert_eq!(missing, vec!["b.txt".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn no_missing_when_all_present() {
+        let dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(dir.path().join("a.txt"), b"a")
+            .await
+            .unwrap();
+        let entries = vec![entry("a.txt")];
+        assert!(missing_tracked_paths(dir.path(), &entries).await.is_empty());
     }
 }

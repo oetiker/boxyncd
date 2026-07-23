@@ -44,6 +44,15 @@ enum Command {
     SyncNow,
     /// Validate config, auth, and connectivity; preview sync actions without making changes
     DryRun,
+    /// Resume a sync root that was suspended after its local folder vanished.
+    Resume {
+        /// Which root to resume (path or numeric index). Omit for all suspended roots.
+        target: Option<String>,
+        /// Re-download everything from Box instead of requiring the local copy
+        /// to be fully restored (see docs). Refused if a present file has local edits.
+        #[arg(long)]
+        from_box: bool,
+    },
     /// Manage the system service
     Service {
         #[command(subcommand)]
@@ -461,6 +470,15 @@ async fn main() -> Result<()> {
             let exit_code = run_dry_run(&cfg).await;
             std::process::exit(exit_code);
         }
+        Command::Resume { target, from_box } => {
+            let pool = db::init_db(db_path).await?;
+            let token_mgr = Arc::new(auth::TokenManager::new(&cfg)?);
+            let client = Arc::new(box_api::BoxClient::new(token_mgr));
+            let engine = sync::SyncEngine::new(pool.clone(), client, cfg.clone());
+            let exit = run_resume(&engine, &pool, &cfg, target.as_deref(), from_box).await;
+            pool.close().await;
+            std::process::exit(exit);
+        }
         Command::Service { .. } => unreachable!("handled above"),
     }
 
@@ -746,6 +764,94 @@ async fn run_dry_run(cfg: &config::Config) -> i32 {
         );
         1
     }
+}
+
+/// Resolve a target (path or index) to root indices; None => all suspended.
+async fn resolve_resume_targets(
+    pool: &sqlx::SqlitePool,
+    cfg: &config::Config,
+    target: Option<&str>,
+) -> Result<Vec<i64>> {
+    match target {
+        None => Ok(sync::state::list_suspended(pool)
+            .await?
+            .into_iter()
+            .map(|s| s.sync_root_index)
+            .collect()),
+        Some(t) => {
+            if let Ok(idx) = t.parse::<i64>()
+                && (idx as usize) < cfg.sync.len()
+            {
+                return Ok(vec![idx]);
+            }
+            // Match by local path.
+            for (i, r) in cfg.sync.iter().enumerate() {
+                if r.local_path.to_string_lossy() == t {
+                    return Ok(vec![i as i64]);
+                }
+            }
+            anyhow::bail!("no sync root matches '{t}'");
+        }
+    }
+}
+
+/// Run the `resume` command against the resolved target(s). Returns the process exit code.
+async fn run_resume(
+    engine: &sync::SyncEngine,
+    pool: &sqlx::SqlitePool,
+    cfg: &config::Config,
+    target: Option<&str>,
+    from_box: bool,
+) -> i32 {
+    let targets = match resolve_resume_targets(pool, cfg, target).await {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    if targets.is_empty() {
+        println!("No suspended sync roots.");
+        return 0;
+    }
+    let mut had_refusal = false;
+    for idx in targets {
+        let path = cfg.sync[idx as usize].local_path.display().to_string();
+        let result = if from_box {
+            engine.resume_root_from_box(idx).await
+        } else {
+            engine.resume_root(idx).await.map(Into::into)
+        };
+        match result {
+            Ok(sync::ResumeReport::Resumed) => {
+                println!("resumed: {path}");
+                if let Err(e) = engine.sync_one_root(idx).await {
+                    eprintln!("  warning: sync after resume failed: {e}");
+                }
+            }
+            Ok(sync::ResumeReport::RefusedMissing(n)) => {
+                had_refusal = true;
+                eprintln!(
+                    "refused: {path} — {n} tracked file(s) still missing locally. \
+                     Restore the folder fully, or use `boxyncd resume --from-box`."
+                );
+            }
+            Ok(sync::ResumeReport::RefusedModified(files)) => {
+                had_refusal = true;
+                eprintln!(
+                    "refused: {path} — {} locally-modified file(s) present; \
+                     resolve them first: {:?}",
+                    files.len(),
+                    files
+                );
+            }
+            Err(e) => {
+                had_refusal = true;
+                eprintln!("error resuming {path}: {e}");
+            }
+        }
+    }
+    if had_refusal { 1 } else { 0 }
 }
 
 /// Return a human-readable (verb, path) pair for a sync action.
