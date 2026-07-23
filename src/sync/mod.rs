@@ -50,9 +50,8 @@ pub enum ResumeOutcome {
 pub enum ResumeReport {
     Resumed,
     RefusedMissing(usize),
-    /// Constructed by Task 8's `resume_root_from_box`; matched here already
-    /// so the CLI handler is ready for it.
-    #[allow(dead_code)]
+    /// Refused: these tracked files exist locally but differ from the last
+    /// known baseline, so re-pulling from Box would silently overwrite them.
     RefusedModified(Vec<String>),
 }
 
@@ -1496,11 +1495,40 @@ impl SyncEngine {
         Ok(ResumeOutcome::Resumed)
     }
 
-    /// TEMPORARY stub: Mode B (--from-box) resume. Replaced by Task 8's real
-    /// implementation, which re-downloads from Box instead of requiring the
-    /// local copy to be fully restored.
-    pub async fn resume_root_from_box(&self, _root_index: i64) -> Result<ResumeReport> {
-        anyhow::bail!("--from-box not yet implemented")
+    /// Mode B resume: re-download from Box. Refuses if any present tracked file
+    /// has local edits. Otherwise deletes alert files, resets the baseline
+    /// (sync_entries + stream_position), clears suspension, and re-syncs — which
+    /// (with an empty baseline) can only Download/Upload, never DeleteRemote.
+    pub async fn resume_root_from_box(&self, root_index: i64) -> Result<ResumeReport> {
+        let root = &self.config.sync[root_index as usize];
+        let base_path = &root.local_path;
+        let entries = state::get_all_for_root(&self.pool, root_index).await?;
+
+        let modified = locally_modified_files(base_path, &entries).await;
+        if !modified.is_empty() {
+            return Ok(ResumeReport::RefusedModified(modified));
+        }
+
+        // Delete the Box alert first so it is not pulled back down as content.
+        self.delete_box_alert(root_index).await;
+        let local_alert = base_path.join(reconciler::ALERT_FILENAME);
+        let _ = tokio::fs::remove_file(&local_alert).await;
+
+        // Reset the baseline: drop tracked entries + stream position for this root.
+        sqlx::query("DELETE FROM sync_entries WHERE sync_root_index = ?")
+            .bind(root_index)
+            .execute(&self.pool)
+            .await
+            .context("Failed to reset sync_entries for --from-box")?;
+        sqlx::query("DELETE FROM stream_positions WHERE sync_root_index = ?")
+            .bind(root_index)
+            .execute(&self.pool)
+            .await
+            .context("Failed to reset stream_position for --from-box")?;
+
+        // Clear suspension; the next sync sees db_count == 0 (initial pull).
+        state::clear_suspension(&self.pool, root_index).await?;
+        Ok(ResumeReport::Resumed)
     }
 
     /// Public wrapper to sync a single root by index (used after resume).
@@ -1585,6 +1613,31 @@ async fn missing_tracked_paths(base_path: &Path, entries: &[SyncEntry]) -> Vec<S
     }
     missing.sort();
     missing
+}
+
+/// Tracked FILES that exist locally but whose content differs from the baseline
+/// `local_sha1`. Missing files and folders are ignored.
+async fn locally_modified_files(base_path: &Path, entries: &[SyncEntry]) -> Vec<String> {
+    let mut modified = Vec::new();
+    for e in entries {
+        if e.entry_type != "file" {
+            continue;
+        }
+        let Some(baseline) = e.local_sha1.as_deref() else {
+            continue;
+        };
+        let p = base_path.join(&e.relative_path);
+        if tokio::fs::symlink_metadata(&p).await.is_err() {
+            continue; // missing => not a modification (will be re-pulled)
+        }
+        if let Ok(sha) = crate::util::hash::compute_sha1(&p).await
+            && sha != baseline
+        {
+            modified.push(e.relative_path.clone());
+        }
+    }
+    modified.sort();
+    modified
 }
 
 /// List a single remote folder, returning its entries and subfolders to recurse into.
@@ -1763,5 +1816,27 @@ mod guard_tests {
             .unwrap();
         let entries = vec![entry("a.txt")];
         assert!(missing_tracked_paths(dir.path(), &entries).await.is_empty());
+    }
+
+    use super::locally_modified_files;
+
+    #[tokio::test]
+    async fn modified_present_file_detected() {
+        let dir = tempfile::tempdir().unwrap();
+        // File exists locally with content whose sha1 differs from baseline.
+        tokio::fs::write(dir.path().join("a.txt"), b"CHANGED")
+            .await
+            .unwrap();
+        let mut e = entry("a.txt");
+        e.local_sha1 = Some("0000000000000000000000000000000000000000".into());
+        let modified = locally_modified_files(dir.path(), &[e]).await;
+        assert_eq!(modified, vec!["a.txt".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn missing_file_is_not_modified() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = entry("gone.txt"); // not on disk
+        assert!(locally_modified_files(dir.path(), &[e]).await.is_empty());
     }
 }
