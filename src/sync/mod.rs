@@ -1409,7 +1409,7 @@ impl SyncEngine {
              \x20   {path}\n\n\
              missing or empty, though it should hold {count} entries tracked\n\
              on Box.com. To protect your data, syncing for THIS folder is\n\
-             PAUSED. Nothing on Box has been deleted.\n\n\
+             PAUSED, so no further deletions will be sent to Box.\n\n\
              LIKELY CAUSE\n\
              \x20 * the folder was deleted / moved / renamed, or\n\
              \x20 * a disk or network mount is not mounted.\n\n\
@@ -1422,7 +1422,7 @@ impl SyncEngine {
              \x20        boxyncd resume --from-box\n\
              \x20    (re-downloads missing files from Box, keeps any extra\n\
              \x20     local files; refused if a present file has local edits.)\n\n\
-             Nothing on Box has been or will be deleted either way.\n\
+             Neither recovery option above deletes anything on Box.\n\
              Reason: {reason}\n\
              Paused at {now}.\n\
              ============================================================\n",
@@ -1630,10 +1630,12 @@ async fn locally_modified_files(base_path: &Path, entries: &[SyncEntry]) -> Vec<
         if tokio::fs::symlink_metadata(&p).await.is_err() {
             continue; // missing => not a modification (will be re-pulled)
         }
-        if let Ok(sha) = crate::util::hash::compute_sha1(&p).await
-            && sha != baseline
-        {
-            modified.push(e.relative_path.clone());
+        match crate::util::hash::compute_sha1(&p).await {
+            Ok(sha) if sha != baseline => modified.push(e.relative_path.clone()),
+            Ok(_) => {}
+            // Present but unreadable: treat as modified so `--from-box` refuses
+            // rather than silently overwriting a file we couldn't verify.
+            Err(_) => modified.push(e.relative_path.clone()),
         }
     }
     modified.sort();
@@ -1838,6 +1840,21 @@ mod guard_tests {
         let dir = tempfile::tempdir().unwrap();
         let e = entry("gone.txt"); // not on disk
         assert!(locally_modified_files(dir.path(), &[e]).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unreadable_present_file_is_reported_modified() {
+        let dir = tempfile::tempdir().unwrap();
+        // Tracked path exists on disk but as a directory, so `compute_sha1`
+        // fails to read it (EISDIR on Linux). This must be treated as
+        // MODIFIED, not silently skipped, so `resume --from-box` refuses
+        // rather than overwriting a file we couldn't verify.
+        tokio::fs::create_dir(dir.path().join("a.txt"))
+            .await
+            .unwrap();
+        let e = entry("a.txt");
+        let modified = locally_modified_files(dir.path(), &[e]).await;
+        assert_eq!(modified, vec!["a.txt".to_string()]);
     }
 
     use super::state;
