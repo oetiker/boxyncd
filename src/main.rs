@@ -487,6 +487,24 @@ async fn main() -> Result<()> {
 
 /// Print a detailed sync status summary.
 async fn print_status(pool: &sqlx::SqlitePool, cfg: &config::Config) -> Result<()> {
+    let suspended = sync::state::list_suspended(pool).await?;
+    if !suspended.is_empty() {
+        println!("⚠  SUSPENDED SYNC ROOTS (deletions to Box are blocked):");
+        for s in &suspended {
+            let path = cfg
+                .sync
+                .get(s.sync_root_index as usize)
+                .map(|r| r.local_path.display().to_string())
+                .unwrap_or_else(|| format!("root #{}", s.sync_root_index));
+            println!(
+                "   {path}\n      reason: {}\n      since:  {}\n      fix:    boxyncd resume   (or: boxyncd resume --from-box)",
+                s.reason.as_deref().unwrap_or("(unknown)"),
+                s.suspended_at.as_deref().unwrap_or("(unknown)"),
+            );
+        }
+        println!();
+    }
+
     // Overall counts
     let total: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM sync_entries")
         .fetch_one(pool)
@@ -648,6 +666,15 @@ async fn run_dry_run(cfg: &config::Config) -> i32 {
         }
     };
 
+    // Suspended roots come from the real on-disk DB only (ro_pool); pool_for_engine
+    // may be a fresh in-memory pool with no migrations, so it must never be queried here.
+    let suspended = if let Some(ref p) = ro_pool {
+        sync::state::list_suspended(p).await.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let is_suspended = |idx: usize| suspended.iter().any(|s| s.sync_root_index as usize == idx);
+
     // For SyncEngine we need a pool. If no DB exists, create an in-memory one.
     let pool_for_engine = if let Some(ref p) = ro_pool {
         p.clone()
@@ -714,7 +741,9 @@ async fn run_dry_run(cfg: &config::Config) -> i32 {
         };
 
         // Sync preview
-        if local_ok && folder_ok {
+        if is_suspended(i) {
+            println!("  Status:        SUSPENDED (vanished local folder) — run `boxyncd resume`");
+        } else if local_ok && folder_ok {
             let engine = sync::SyncEngine::new(
                 pool_for_engine.clone(),
                 client.clone().unwrap(),
