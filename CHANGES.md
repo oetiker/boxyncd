@@ -10,6 +10,8 @@
 
 ### Fixed
 
+- A suspended sync root whose folder had vanished was re-created to hold `00-BOXYNCD-ALERT.txt`. On a mount point whose file system was not mounted, that new folder made the later mount fail. boxyncd now writes the local alert only into an existing folder and otherwise logs it; the copy of the alert on Box is uploaded in either case.
+
 ## 0.8.0 - 2026-07-23
 
 ### New

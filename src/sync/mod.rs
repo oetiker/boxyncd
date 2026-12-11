@@ -1424,8 +1424,9 @@ impl SyncEngine {
     }
 
     /// Best-effort: write the `00-BOXYNCD-ALERT.txt` breadcrumb into the local
-    /// root (created if needed) and upload a copy to the Box folder root, so a
-    /// user sees the alert whether they look at the filesystem or the Box UI.
+    /// root (only if the root folder exists) and upload a copy to the Box
+    /// folder root, so a user sees the alert whether they look at the
+    /// filesystem or the Box UI.
     /// Written once per trip (guarded by the `alert_written` flag by the caller).
     async fn write_alert_files(&self, root_index: i64, tracked_count: u64, reason: &str) {
         let root = &self.config.sync[root_index as usize];
@@ -1462,31 +1463,22 @@ impl SyncEngine {
             now = now,
         );
 
-        // Local copy (best-effort). Create the root dir if it is missing so the
-        // breadcrumb is visible where the user looks.
-        if let Err(e) = tokio::fs::create_dir_all(base_path).await {
-            tracing::warn!(error = %e, "could not create root dir for alert file");
-        }
-        let local_alert = base_path.join(reconciler::ALERT_FILENAME);
-        if let Err(e) = tokio::fs::write(&local_alert, body.as_bytes()).await {
-            tracing::warn!(error = %e, path = %local_alert.display(), "could not write local alert file");
-        }
+        write_local_alert(base_path, &body).await;
 
-        // Box copy (best-effort). Upload the same file to the Box folder root.
-        if local_alert.exists() {
-            match self
-                .client
-                .upload_file(
-                    &local_alert,
-                    &root.box_folder_id,
-                    reconciler::ALERT_FILENAME,
-                    None,
-                )
-                .await
-            {
-                Ok(_) => tracing::info!("uploaded alert breadcrumb to Box"),
-                Err(e) => tracing::warn!(error = %e, "could not upload alert file to Box"),
-            }
+        // Box copy (best-effort), uploaded from memory so it does not depend
+        // on the local copy.
+        match self
+            .client
+            .upload_bytes(
+                body.into_bytes(),
+                &root.box_folder_id,
+                reconciler::ALERT_FILENAME,
+                None,
+            )
+            .await
+        {
+            Ok(_) => tracing::info!("uploaded alert breadcrumb to Box"),
+            Err(e) => tracing::warn!(error = %e, "could not upload alert file to Box"),
         }
     }
 
@@ -1607,6 +1599,31 @@ fn action_path(action: &SyncAction) -> Option<&str> {
         | SyncAction::Conflict { relative_path, .. }
         | SyncAction::RecordSynced { relative_path } => Some(relative_path),
         SyncAction::DeleteRemote { .. } | SyncAction::RemoveDbEntry { .. } => None,
+    }
+}
+
+/// Write the alert breadcrumb into `base_path` if that folder exists. Never
+/// creates it: on fugu (2026-12-05) the ZFS dataset holding the root was not
+/// mounted, and creating the root on the bare mount point made it non-empty,
+/// so `zfs mount` of the real dataset failed. Returns true if written.
+async fn write_local_alert(base_path: &Path, body: &str) -> bool {
+    let is_dir = tokio::fs::metadata(base_path)
+        .await
+        .is_ok_and(|m| m.is_dir());
+    if !is_dir {
+        tracing::warn!(
+            root = %base_path.display(),
+            "sync root folder is missing; not creating it, alert goes to the log and Box only"
+        );
+        return false;
+    }
+    let local_alert = base_path.join(reconciler::ALERT_FILENAME);
+    match tokio::fs::write(&local_alert, body.as_bytes()).await {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(error = %e, path = %local_alert.display(), "could not write local alert file");
+            false
+        }
     }
 }
 
@@ -1972,6 +1989,24 @@ mod guard_tests {
             .collect();
         keys.sort();
         assert_eq!(keys, ["Grüße.txt", "Müller", "Müller/x.txt", "TÜV.pdf"]);
+    }
+
+    #[tokio::test]
+    async fn local_alert_never_creates_missing_root() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("SPEAG_USA");
+        assert!(!super::write_local_alert(&root, "alert").await);
+        assert!(!root.exists(), "missing root must not be created");
+    }
+
+    #[tokio::test]
+    async fn local_alert_written_into_existing_root() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(super::write_local_alert(root.path(), "alert").await);
+        let got = tokio::fs::read_to_string(root.path().join(ALERT_FILENAME))
+            .await
+            .unwrap();
+        assert_eq!(got, "alert");
     }
 
     #[tokio::test]
