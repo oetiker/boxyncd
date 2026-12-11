@@ -8,6 +8,8 @@
 
 ### Changed
 
+- `boxyncd service install` now makes the service wait for the sync folders to be mounted. The systemd unit gets a `RequiresMountsFor=` line for each `[[sync]]` `local_path`, and the SMF manifest on illumos depends on `svc:/system/filesystem/local:default`. Before, boxyncd could start ahead of the mount, find its folder empty and suspend the sync root; run `boxyncd service install` again to get the new dependency.
+
 ### Fixed
 
 - A suspended sync root whose folder had vanished was re-created to hold `00-BOXYNCD-ALERT.txt`. On a mount point whose file system was not mounted, that new folder made the later mount fail. boxyncd now writes the local alert only into an existing folder and otherwise logs it; the copy of the alert on Box is uploaded in either case.

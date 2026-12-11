@@ -51,16 +51,33 @@ fn service_file_path() -> Result<PathBuf> {
     Ok(service_dir()?.join("boxyncd.service"))
 }
 
-fn generate_unit_file(exe_path: &Path, config_path: Option<&Path>) -> String {
+/// Quote a path for a unit file value: double quotes, with `\\` and `"`
+/// escaped and `%` doubled so systemd does not read it as a specifier.
+fn unit_quote(path: &Path) -> String {
+    let s = path
+        .display()
+        .to_string()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%");
+    format!("\"{s}\"")
+}
+
+fn generate_unit_file(exe_path: &Path, config_path: Option<&Path>, mounts: &[PathBuf]) -> String {
     let exec_start = match config_path {
         Some(cfg) => format!("{} -c {} start", exe_path.display(), cfg.display()),
         None => format!("{} start", exe_path.display()),
     };
+    let requires_mounts: String = mounts
+        .iter()
+        .map(|p| format!("RequiresMountsFor={}\n", unit_quote(p)))
+        .collect();
     format!(
         "[Unit]\n\
          Description=Bidirectional Box.com file sync daemon\n\
          After=network-online.target\n\
          Wants=network-online.target\n\
+         {requires_mounts}\
          \n\
          [Service]\n\
          Type=simple\n\
@@ -106,7 +123,15 @@ fn run_cmd(cmd: &mut Command, description: &str) -> Result<()> {
 
 pub fn install(config_path: Option<&Path>) -> Result<()> {
     let exe = std::env::current_exe().context("cannot determine path to current executable")?;
-    let unit = generate_unit_file(&exe, config_path);
+    let mounts = match crate::config::sync_root_paths(config_path) {
+        Ok(paths) => paths,
+        Err(e) => {
+            eprintln!("Warning: {e:#}");
+            eprintln!("The unit will not wait for the sync folders to be mounted.");
+            Vec::new()
+        }
+    };
+    let unit = generate_unit_file(&exe, config_path, &mounts);
 
     let dir = service_dir()?;
     std::fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
@@ -169,4 +194,37 @@ pub fn log() -> Result<()> {
     let err = journalctl(&["-u", "boxyncd", "-f"]).exec();
     // CommandExt::exec() only returns on error
     Err(err).context("failed to exec journalctl")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unit_requires_mounts_for_each_root() {
+        let unit = generate_unit_file(
+            Path::new("/usr/bin/boxyncd"),
+            None,
+            &[
+                PathBuf::from("/share/box"),
+                PathBuf::from("/data/my 50% \"x\""),
+            ],
+        );
+        assert!(
+            unit.contains("RequiresMountsFor=\"/share/box\"\n"),
+            "{unit}"
+        );
+        assert!(
+            unit.contains(r#"RequiresMountsFor="/data/my 50%% \"x\"""#),
+            "{unit}"
+        );
+        // Must sit in [Unit], before [Service].
+        assert!(unit.find("RequiresMountsFor").unwrap() < unit.find("[Service]").unwrap());
+    }
+
+    #[test]
+    fn unit_without_roots_has_no_mount_dependency() {
+        let unit = generate_unit_file(Path::new("/usr/bin/boxyncd"), None, &[]);
+        assert!(!unit.contains("RequiresMountsFor"));
+    }
 }

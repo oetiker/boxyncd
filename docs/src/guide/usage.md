@@ -73,7 +73,7 @@ boxyncd service status       # Show systemctl status
 boxyncd service log          # Tail service logs (journalctl -f)
 ```
 
-The `install` command generates a systemd unit file using the path of the current binary and writes it to `~/.config/systemd/user/boxyncd.service`. If lingering is not enabled for your user account, it will print a warning with the command to enable it.
+The `install` command generates a systemd unit file using the path of the current binary and writes it to `~/.config/systemd/user/boxyncd.service`. The unit gets one `RequiresMountsFor=` line per `[[sync]]` `local_path` in the config file, so the service starts only after those file systems are mounted; run `boxyncd service install` again after changing the sync roots. On illumos the SMF manifest depends on `svc:/system/filesystem/local:default`. If lingering is not enabled for your user account, it will print a warning with the command to enable it.
 
 ### Recovering a Suspended Sync Folder
 

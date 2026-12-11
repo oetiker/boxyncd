@@ -206,6 +206,30 @@ fn offer_create_config(path: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// Local paths of the sync roots in the config file, for `service install`.
+/// Unlike `load_config` this needs no credentials and never prompts; a
+/// missing or unreadable file yields an error the caller can report.
+pub fn sync_root_paths(path: Option<&Path>) -> Result<Vec<PathBuf>> {
+    #[derive(Deserialize)]
+    struct Roots {
+        #[serde(default)]
+        sync: Vec<RootPath>,
+    }
+    #[derive(Deserialize)]
+    struct RootPath {
+        local_path: PathBuf,
+    }
+    let path = match path {
+        Some(p) => p.to_path_buf(),
+        None => default_config_path()?,
+    };
+    let content = std::fs::read_to_string(&path)
+        .with_context(|| format!("Failed to read config file: {}", path.display()))?;
+    let roots: Roots = toml::from_str(&content)
+        .with_context(|| format!("Failed to parse config file: {}", path.display()))?;
+    Ok(roots.sync.into_iter().map(|r| r.local_path).collect())
+}
+
 pub fn load_config(path: Option<&Path>) -> Result<Config> {
     let path = match path {
         Some(p) => p.to_path_buf(),
