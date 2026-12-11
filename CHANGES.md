@@ -12,6 +12,8 @@
 
 ### Fixed
 
+- `00-BOXYNCD-ALERT.txt`, `boxyncd status` and the log told users to run `boxyncd resume` even when the daemon runs with `-c <config>`, so the command looked at the wrong config. These hints now include the `-c` option the daemon was started with.
+- When the network was not up yet, the log showed `could not upload alert file to Box` and the alert never reached Box. boxyncd now tries again on each sync pass until the Box copy is in place.
 - A suspended sync root whose folder had vanished was re-created to hold `00-BOXYNCD-ALERT.txt`. On a mount point whose file system was not mounted, that new folder made the later mount fail. boxyncd now writes the local alert only into an existing folder and otherwise logs it; the copy of the alert on Box is uploaded in either case.
 
 ## 0.8.0 - 2026-07-23

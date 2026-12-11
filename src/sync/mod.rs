@@ -169,14 +169,17 @@ impl SyncEngine {
                         root = %base_path.display(),
                         tracked = db_count,
                         reason = %reason,
+                        fix = %format!("{} resume", self.config.cli_prefix()),
                         "SUSPENDING sync root: local folder vanished/empty — refusing to \
-                         propagate deletions to Box. Run `boxyncd resume` after restoring it."
+                         propagate deletions to Box. Run the fix command after restoring it."
                     );
                     state::suspend(&self.pool, root_index, &reason).await?;
                 }
-                // Write the breadcrumb once.
-                if !state::alert_written(&self.pool, root_index).await? {
-                    self.write_alert_files(root_index, db_count, &reason).await;
+                // Write the breadcrumb once it has reached Box; until then
+                // retry on every pass (the network may not be up at boot).
+                if !state::alert_written(&self.pool, root_index).await?
+                    && self.write_alert_files(root_index, db_count, &reason).await
+                {
                     state::mark_alert_written(&self.pool, root_index).await?;
                 }
                 return Ok(SyncOutcome::default());
@@ -1035,12 +1038,14 @@ impl SyncEngine {
                 root = %base_path.display(),
                 tracked = db_count,
                 reason = %reason,
+                fix = %format!("{} resume", self.config.cli_prefix()),
                 "SUSPENDING sync root from targeted change: local folder vanished/empty. \
-                 Run `boxyncd resume` after restoring it."
+                 Run the fix command after restoring it."
             );
             state::suspend(&self.pool, root_index, &reason).await?;
-            if !state::alert_written(&self.pool, root_index).await? {
-                self.write_alert_files(root_index, db_count, &reason).await;
+            if !state::alert_written(&self.pool, root_index).await?
+                && self.write_alert_files(root_index, db_count, &reason).await
+            {
                 state::mark_alert_written(&self.pool, root_index).await?;
             }
             return Ok(SyncOutcome::default());
@@ -1427,8 +1432,9 @@ impl SyncEngine {
     /// root (only if the root folder exists) and upload a copy to the Box
     /// folder root, so a user sees the alert whether they look at the
     /// filesystem or the Box UI.
-    /// Written once per trip (guarded by the `alert_written` flag by the caller).
-    async fn write_alert_files(&self, root_index: i64, tracked_count: u64, reason: &str) {
+    /// Returns true once the Box copy is in place; the caller then sets the
+    /// `alert_written` flag so this runs once per trip.
+    async fn write_alert_files(&self, root_index: i64, tracked_count: u64, reason: &str) -> bool {
         let root = &self.config.sync[root_index as usize];
         let base_path = &root.local_path;
         let now = chrono::Utc::now().to_rfc3339();
@@ -1446,11 +1452,11 @@ impl SyncEngine {
              \x20 * a disk or network mount is not mounted.\n\n\
              HOW TO FIX\n\
              \x20 A) Restore the folder so it contains ALL its files, then:\n\
-             \x20        boxyncd resume\n\
+             \x20        {cli} resume\n\
              \x20    (refused unless every file boxyncd tracks is present.)\n\n\
              \x20 B) If the local copy is gone or incomplete and you want Box\n\
              \x20    to restore what's missing:\n\
-             \x20        boxyncd resume --from-box\n\
+             \x20        {cli} resume --from-box\n\
              \x20    (re-downloads missing files from Box, keeps any extra\n\
              \x20     local files; refused if a present file has local edits.)\n\n\
              Neither recovery option above deletes anything on Box.\n\
@@ -1461,6 +1467,7 @@ impl SyncEngine {
             count = tracked_count,
             reason = reason,
             now = now,
+            cli = self.config.cli_prefix(),
         );
 
         write_local_alert(base_path, &body).await;
@@ -1477,8 +1484,24 @@ impl SyncEngine {
             )
             .await
         {
-            Ok(_) => tracing::info!("uploaded alert breadcrumb to Box"),
-            Err(e) => tracing::warn!(error = %e, "could not upload alert file to Box"),
+            Ok(_) => {
+                tracing::info!("uploaded alert breadcrumb to Box");
+                true
+            }
+            Err(e) => {
+                // A copy left by an earlier attempt counts as written.
+                let on_box = self
+                    .client
+                    .list_folder_items(&root.box_folder_id)
+                    .await
+                    .is_ok_and(|items| {
+                        items.iter().any(|it| it.name == reconciler::ALERT_FILENAME)
+                    });
+                if !on_box {
+                    tracing::warn!(error = %e, "could not upload alert file to Box, will retry");
+                }
+                on_box
+            }
         }
     }
 
@@ -1947,9 +1970,16 @@ mod guard_tests {
 
     /// Engine with no Box tokens: fine for code paths that never hit the API.
     fn offline_engine(pool: sqlx::SqlitePool, token_dir: &Path) -> SyncEngine {
+        offline_engine_with(pool, token_dir, crate::config::auth_only_config())
+    }
+
+    fn offline_engine_with(
+        pool: sqlx::SqlitePool,
+        token_dir: &Path,
+        mut cfg: crate::config::Config,
+    ) -> SyncEngine {
         // reqwest needs a process-wide rustls provider (main installs it).
         let _ = rustls_graviola::default_provider().install_default();
-        let mut cfg = crate::config::auth_only_config();
         cfg.auth.token_path = Some(token_dir.join("tokens.json"));
         let tm = Arc::new(crate::auth::TokenManager::new(&cfg).unwrap());
         SyncEngine::new(pool, Arc::new(BoxClient::new(tm)), cfg)
@@ -1989,6 +2019,40 @@ mod guard_tests {
             .collect();
         keys.sort();
         assert_eq!(keys, ["Grüße.txt", "Müller", "Müller/x.txt", "TÜV.pdf"]);
+    }
+
+    #[tokio::test]
+    async fn alert_flag_stays_unset_until_box_copy_lands() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::auth_only_config();
+        cfg.config_path = Some("/opt/boxyncd/config.toml".into());
+        cfg.sync.push(crate::config::SyncRoot {
+            local_path: root.path().to_path_buf(),
+            box_folder_id: "123".into(),
+            exclude: Vec::new(),
+            remote_trash_path: None,
+            remote_trash_days: None,
+        });
+        let pool = mem_pool().await;
+        state::suspend(&pool, 0, "local sync root is empty")
+            .await
+            .unwrap();
+        let engine = offline_engine_with(pool.clone(), tokens.path(), cfg);
+
+        // No Box tokens: the upload fails, so the flag must stay unset and
+        // the next pass must try again.
+        engine.sync_root(0).await.unwrap();
+        assert!(!state::alert_written(&pool, 0).await.unwrap());
+
+        let text = tokio::fs::read_to_string(root.path().join(ALERT_FILENAME))
+            .await
+            .unwrap();
+        assert!(
+            text.contains("boxyncd -c /opt/boxyncd/config.toml resume\n"),
+            "{text}"
+        );
+        assert!(text.contains("boxyncd -c /opt/boxyncd/config.toml resume --from-box"));
     }
 
     #[tokio::test]

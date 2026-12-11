@@ -37,6 +37,20 @@ pub struct Config {
     pub auth: AuthConfig,
     #[serde(default)]
     pub sync: Vec<SyncRoot>,
+    /// Config file given with `-c`, if any (not read from the file).
+    #[serde(skip)]
+    pub config_path: Option<PathBuf>,
+}
+
+impl Config {
+    /// The `boxyncd` command line prefix a user must type to reach this
+    /// config: with `-c <path>` when the config is not at the default place.
+    pub fn cli_prefix(&self) -> String {
+        match &self.config_path {
+            Some(p) => format!("boxyncd -c {}", p.display()),
+            None => "boxyncd".to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -166,6 +180,7 @@ pub fn auth_only_config() -> Config {
         general: GeneralConfig::default(),
         auth: AuthConfig::default(),
         sync: Vec::new(),
+        config_path: None,
     }
 }
 
@@ -231,6 +246,7 @@ pub fn sync_root_paths(path: Option<&Path>) -> Result<Vec<PathBuf>> {
 }
 
 pub fn load_config(path: Option<&Path>) -> Result<Config> {
+    let explicit_path = path.map(Path::to_path_buf);
     let path = match path {
         Some(p) => p.to_path_buf(),
         None => default_config_path()?,
@@ -250,8 +266,9 @@ pub fn load_config(path: Option<&Path>) -> Result<Config> {
         }
     };
 
-    let config: Config = toml::from_str(&content)
+    let mut config: Config = toml::from_str(&content)
         .with_context(|| format!("Failed to parse config file: {}", path.display()))?;
+    config.config_path = explicit_path;
 
     // Only require credentials in the config when no built-in values are available
     if config.auth.client_id.is_empty() && !has_builtin_credentials() {
@@ -268,4 +285,17 @@ pub fn load_config(path: Option<&Path>) -> Result<Config> {
     }
 
     Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_prefix_names_explicit_config() {
+        let mut cfg = auth_only_config();
+        assert_eq!(cfg.cli_prefix(), "boxyncd");
+        cfg.config_path = Some(PathBuf::from("/opt/boxyncd/config.toml"));
+        assert_eq!(cfg.cli_prefix(), "boxyncd -c /opt/boxyncd/config.toml");
+    }
 }

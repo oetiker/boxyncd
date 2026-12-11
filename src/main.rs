@@ -504,9 +504,10 @@ async fn print_status(pool: &sqlx::SqlitePool, cfg: &config::Config) -> Result<(
                 .map(|r| r.local_path.display().to_string())
                 .unwrap_or_else(|| format!("root #{}", s.sync_root_index));
             println!(
-                "   {path}\n      reason: {}\n      since:  {}\n      fix:    boxyncd resume   (or: boxyncd resume --from-box)",
+                "   {path}\n      reason: {}\n      since:  {}\n      fix:    {cli} resume   (or: {cli} resume --from-box)",
                 s.reason.as_deref().unwrap_or("(unknown)"),
                 s.suspended_at.as_deref().unwrap_or("(unknown)"),
+                cli = cfg.cli_prefix(),
             );
         }
         println!();
@@ -749,7 +750,10 @@ async fn run_dry_run(cfg: &config::Config) -> i32 {
 
         // Sync preview
         if is_suspended(i) {
-            println!("  Status:        SUSPENDED (vanished local folder) — run `boxyncd resume`");
+            println!(
+                "  Status:        SUSPENDED (vanished local folder) — run `{} resume`",
+                cfg.cli_prefix()
+            );
         } else if local_ok && folder_ok {
             let engine = sync::SyncEngine::new(
                 pool_for_engine.clone(),
@@ -869,7 +873,8 @@ async fn run_resume(
                 had_refusal = true;
                 eprintln!(
                     "refused: {path} — {n} tracked file(s) still missing locally. \
-                     Restore the folder fully, or use `boxyncd resume --from-box`."
+                     Restore the folder fully, or use `{} resume --from-box`.",
+                    cfg.cli_prefix()
                 );
             }
             Ok(sync::ResumeReport::RefusedModified(files)) => {
