@@ -4,6 +4,8 @@
 
 ### New
 
+- Local file names that are not valid UTF-8 (for example Latin-1 names on an old Samba share) now sync to Box under their UTF-8 form, and the local file keeps its name. Before, such a file never uploaded and the log repeated `Cannot open … No such file or directory` on every sync. The new `general.legacy_filename_charset` setting selects `latin1` (default), `iso-8859-15` or `windows-1252`.
+
 ### Changed
 
 ### Fixed

@@ -150,7 +150,14 @@ async fn check_local_change(
 
     let relative = match change.path.strip_prefix(base_path) {
         Ok(r) if r.as_os_str().is_empty() => return None, // sync root dir itself
-        Ok(r) => r.to_string_lossy().into_owned(),
+        Ok(_) => match crate::util::path::relative_path(
+            base_path,
+            &change.path,
+            cfg.general.legacy_filename_charset,
+        ) {
+            Ok(rel) => rel,
+            Err(_) => return Some(String::new()),
+        },
         Err(_) => return Some(String::new()), // shouldn't happen, let caller handle
     };
 

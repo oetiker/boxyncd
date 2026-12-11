@@ -15,6 +15,11 @@ log_level = "info"
 max_concurrent_transfers = 4
 # Custom path for the SQLite database file (default: ~/.local/share/boxyncd/sync.db)
 # db_path = "/custom/path/sync.db"
+# Charset of local file names that are not valid UTF-8, for example names
+# written by a Samba server with an 8-bit "unix charset". Such names are
+# uploaded to Box in UTF-8; the local file keeps its name.
+# One of "latin1" (default), "iso-8859-15", "windows-1252".
+# legacy_filename_charset = "latin1"
 
 # [auth]
 # Official release builds ship with built-in Box app credentials.

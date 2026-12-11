@@ -73,6 +73,11 @@ pub struct SyncEngine {
 }
 
 impl SyncEngine {
+    /// Charset for local file names that are not valid UTF-8.
+    fn charset(&self) -> sync_path::LegacyCharset {
+        self.config.general.legacy_filename_charset
+    }
+
     pub fn new(pool: SqlitePool, client: Arc<BoxClient>, config: Config) -> Self {
         let max_concurrent = config.general.max_concurrent_transfers;
         Self {
@@ -292,7 +297,7 @@ impl SyncEngine {
 
             if remote_ts < local_ts {
                 // Remote is older — set local mtime to match
-                let full_path = base_path.join(path);
+                let full_path = sync_path::local_path(base_path, path, self.charset());
                 let ts_str = remote.modified_at.as_deref().unwrap_or_default();
                 downloader::set_file_mtime(&full_path, ts_str)?;
                 // Re-read local mtime and update DB
@@ -428,7 +433,28 @@ impl SyncEngine {
                     continue;
                 }
 
-                let relative = sync_path::relative_path(base_path, &path)?;
+                let relative = sync_path::relative_path(base_path, &path, self.charset())?;
+                let (key_name, converted) =
+                    sync_path::name_to_key(&entry.file_name(), self.charset());
+                if converted {
+                    // A UTF-8 twin would map to the same sync key: sync only
+                    // the UTF-8 one and leave the legacy-named entry alone.
+                    if tokio::fs::symlink_metadata(dir.join(&key_name))
+                        .await
+                        .is_ok()
+                    {
+                        tracing::warn!(
+                            path = %relative,
+                            "skipping non-UTF-8 name: an entry with the same name in UTF-8 exists"
+                        );
+                        continue;
+                    }
+                    tracing::debug!(
+                        path = %relative,
+                        charset = ?self.charset(),
+                        "decoded non-UTF-8 file name"
+                    );
+                }
 
                 // Check exclude patterns
                 if sync_path::matches_exclude(&relative, exclude) {
@@ -556,6 +582,7 @@ impl SyncEngine {
                     relative_path,
                     base_path,
                     root_index,
+                    self.charset(),
                 )
                 .await?;
             }
@@ -580,6 +607,7 @@ impl SyncEngine {
                     base_path,
                     &resolved_parent,
                     root_index,
+                    self.charset(),
                 )
                 .await?;
                 outcome.modified_remote = true;
@@ -595,7 +623,7 @@ impl SyncEngine {
                     &self.client,
                     &self.pool,
                     relative_path,
-                    base_path,
+                    &sync_path::local_path(base_path, relative_path, self.charset()),
                     file_id,
                     etag.as_deref(),
                     root_index,
@@ -605,7 +633,7 @@ impl SyncEngine {
             }
 
             SyncAction::DeleteLocal { relative_path } => {
-                let full_path = base_path.join(relative_path);
+                let full_path = sync_path::local_path(base_path, relative_path, self.charset());
                 let root = &self.config.sync[root_index as usize];
 
                 if let Some(trash_base) = root.resolved_remote_trash_path() {
@@ -696,7 +724,7 @@ impl SyncEngine {
             }
 
             SyncAction::CreateLocalDir { relative_path } => {
-                let full_path = base_path.join(relative_path);
+                let full_path = sync_path::local_path(base_path, relative_path, self.charset());
                 tracing::info!(path = %relative_path, "creating local directory");
                 tokio::fs::create_dir_all(&full_path)
                     .await
@@ -793,11 +821,12 @@ impl SyncEngine {
                     &conflict_rel,
                     base_path,
                     root_index,
+                    self.charset(),
                 )
                 .await?;
 
                 // Also record the local version's current state
-                let local_path = base_path.join(relative_path);
+                let local_path = sync_path::local_path(base_path, relative_path, self.charset());
                 if local_path.exists() {
                     let local_sha1 = hash::compute_sha1(&local_path).await?;
                     let local_meta = tokio::fs::metadata(&local_path).await?;
@@ -874,7 +903,8 @@ impl SyncEngine {
                 {
                     if remote_ts < local_ts {
                         // Remote is older — pull it to local
-                        let full_path = base_path.join(relative_path);
+                        let full_path =
+                            sync_path::local_path(base_path, relative_path, self.charset());
                         let ts_str = remote
                             .and_then(|r| r.modified_at.clone())
                             .unwrap_or_default();
@@ -1154,7 +1184,7 @@ impl SyncEngine {
         base_path: &Path,
         relative_path: &str,
     ) -> Result<Option<LocalEntry>> {
-        let full_path = base_path.join(relative_path);
+        let full_path = sync_path::local_path(base_path, relative_path, self.charset());
         let meta = match tokio::fs::symlink_metadata(&full_path).await {
             Ok(m) => m,
             Err(_) => return Ok(None), // truly doesn't exist
@@ -1483,7 +1513,7 @@ impl SyncEngine {
         let root = &self.config.sync[root_index as usize];
         let base_path = &root.local_path;
         let entries = state::get_all_for_root(&self.pool, root_index).await?;
-        let missing = missing_tracked_paths(base_path, &entries).await;
+        let missing = missing_tracked_paths(base_path, &entries, self.charset()).await;
         if !missing.is_empty() {
             return Ok(ResumeOutcome::RefusedMissing(missing.len()));
         }
@@ -1504,7 +1534,7 @@ impl SyncEngine {
         let base_path = &root.local_path;
         let entries = state::get_all_for_root(&self.pool, root_index).await?;
 
-        let modified = locally_modified_files(base_path, &entries).await;
+        let modified = locally_modified_files(base_path, &entries, self.charset()).await;
         if !modified.is_empty() {
             return Ok(ResumeReport::RefusedModified(modified));
         }
@@ -1603,10 +1633,14 @@ async fn root_has_content_at(base_path: &Path, excludes: &[String]) -> bool {
 }
 
 /// Tracked relative paths that are absent on local disk (files and folders).
-async fn missing_tracked_paths(base_path: &Path, entries: &[SyncEntry]) -> Vec<String> {
+async fn missing_tracked_paths(
+    base_path: &Path,
+    entries: &[SyncEntry],
+    charset: sync_path::LegacyCharset,
+) -> Vec<String> {
     let mut missing = Vec::new();
     for e in entries {
-        let p = base_path.join(&e.relative_path);
+        let p = sync_path::local_path(base_path, &e.relative_path, charset);
         if tokio::fs::symlink_metadata(&p).await.is_err() {
             missing.push(e.relative_path.clone());
         }
@@ -1617,7 +1651,11 @@ async fn missing_tracked_paths(base_path: &Path, entries: &[SyncEntry]) -> Vec<S
 
 /// Tracked FILES that exist locally but whose content differs from the baseline
 /// `local_sha1`. Missing files and folders are ignored.
-async fn locally_modified_files(base_path: &Path, entries: &[SyncEntry]) -> Vec<String> {
+async fn locally_modified_files(
+    base_path: &Path,
+    entries: &[SyncEntry],
+    charset: sync_path::LegacyCharset,
+) -> Vec<String> {
     let mut modified = Vec::new();
     for e in entries {
         if e.entry_type != "file" {
@@ -1626,7 +1664,7 @@ async fn locally_modified_files(base_path: &Path, entries: &[SyncEntry]) -> Vec<
         let Some(baseline) = e.local_sha1.as_deref() else {
             continue;
         };
-        let p = base_path.join(&e.relative_path);
+        let p = sync_path::local_path(base_path, &e.relative_path, charset);
         if tokio::fs::symlink_metadata(&p).await.is_err() {
             continue; // missing => not a modification (will be re-pulled)
         }
@@ -1806,7 +1844,12 @@ mod guard_tests {
             .await
             .unwrap();
         let entries = vec![entry("a.txt"), entry("b.txt")];
-        let missing = missing_tracked_paths(dir.path(), &entries).await;
+        let missing = missing_tracked_paths(
+            dir.path(),
+            &entries,
+            crate::util::path::LegacyCharset::Latin1,
+        )
+        .await;
         assert_eq!(missing, vec!["b.txt".to_string()]);
     }
 
@@ -1817,7 +1860,15 @@ mod guard_tests {
             .await
             .unwrap();
         let entries = vec![entry("a.txt")];
-        assert!(missing_tracked_paths(dir.path(), &entries).await.is_empty());
+        assert!(
+            missing_tracked_paths(
+                dir.path(),
+                &entries,
+                crate::util::path::LegacyCharset::Latin1
+            )
+            .await
+            .is_empty()
+        );
     }
 
     use super::locally_modified_files;
@@ -1831,7 +1882,9 @@ mod guard_tests {
             .unwrap();
         let mut e = entry("a.txt");
         e.local_sha1 = Some("0000000000000000000000000000000000000000".into());
-        let modified = locally_modified_files(dir.path(), &[e]).await;
+        let modified =
+            locally_modified_files(dir.path(), &[e], crate::util::path::LegacyCharset::Latin1)
+                .await;
         assert_eq!(modified, vec!["a.txt".to_string()]);
     }
 
@@ -1839,7 +1892,11 @@ mod guard_tests {
     async fn missing_file_is_not_modified() {
         let dir = tempfile::tempdir().unwrap();
         let e = entry("gone.txt"); // not on disk
-        assert!(locally_modified_files(dir.path(), &[e]).await.is_empty());
+        assert!(
+            locally_modified_files(dir.path(), &[e], crate::util::path::LegacyCharset::Latin1)
+                .await
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -1853,7 +1910,9 @@ mod guard_tests {
             .await
             .unwrap();
         let e = entry("a.txt");
-        let modified = locally_modified_files(dir.path(), &[e]).await;
+        let modified =
+            locally_modified_files(dir.path(), &[e], crate::util::path::LegacyCharset::Latin1)
+                .await;
         assert_eq!(modified, vec!["a.txt".to_string()]);
     }
 
@@ -1863,6 +1922,56 @@ mod guard_tests {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
         pool
+    }
+
+    use super::{BoxClient, SyncEngine};
+    use std::path::Path;
+    use std::sync::Arc;
+
+    /// Engine with no Box tokens: fine for code paths that never hit the API.
+    fn offline_engine(pool: sqlx::SqlitePool, token_dir: &Path) -> SyncEngine {
+        // reqwest needs a process-wide rustls provider (main installs it).
+        let _ = rustls_graviola::default_provider().install_default();
+        let mut cfg = crate::config::auth_only_config();
+        cfg.auth.token_path = Some(token_dir.join("tokens.json"));
+        let tm = Arc::new(crate::auth::TokenManager::new(&cfg).unwrap());
+        SyncEngine::new(pool, Arc::new(BoxClient::new(tm)), cfg)
+    }
+
+    #[tokio::test]
+    async fn walk_decodes_latin1_names_and_skips_utf8_twin() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        let p = root.path();
+        tokio::fs::write(p.join(OsStr::from_bytes(b"T\xdcV.pdf")), b"a")
+            .await
+            .unwrap();
+        tokio::fs::write(p.join("Grüße.txt"), b"utf8")
+            .await
+            .unwrap();
+        tokio::fs::write(p.join(OsStr::from_bytes(b"Gr\xfc\xdfe.txt")), b"legacy")
+            .await
+            .unwrap();
+        let legacy_dir = p.join(OsStr::from_bytes(b"M\xfcller"));
+        tokio::fs::create_dir(&legacy_dir).await.unwrap();
+        tokio::fs::write(legacy_dir.join("x.txt"), b"x")
+            .await
+            .unwrap();
+
+        let engine = offline_engine(mem_pool().await, tokens.path());
+        let db = std::collections::HashMap::new();
+        let mut keys: Vec<String> = engine
+            .walk_local_tree(p, &[], &db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.relative_path)
+            .collect();
+        keys.sort();
+        assert_eq!(keys, ["Grüße.txt", "Müller", "Müller/x.txt", "TÜV.pdf"]);
     }
 
     #[tokio::test]

@@ -52,6 +52,9 @@ pub struct GeneralConfig {
     pub max_concurrent_transfers: usize,
     /// Custom path for the SQLite database file
     pub db_path: Option<PathBuf>,
+    /// Charset assumed for local file names that are not valid UTF-8
+    #[serde(default)]
+    pub legacy_filename_charset: crate::util::path::LegacyCharset,
 }
 
 impl Default for GeneralConfig {
@@ -62,6 +65,7 @@ impl Default for GeneralConfig {
             log_level: default_log_level(),
             max_concurrent_transfers: default_max_concurrent(),
             db_path: None,
+            legacy_filename_charset: Default::default(),
         }
     }
 }

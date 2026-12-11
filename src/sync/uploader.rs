@@ -5,6 +5,7 @@ use sqlx::SqlitePool;
 
 use crate::box_api::BoxClient;
 use crate::util::hash;
+use crate::util::path::{self as sync_path, LegacyCharset};
 
 use super::state::{self, SyncEntry};
 
@@ -16,11 +17,15 @@ pub async fn upload_and_record(
     base_path: &Path,
     parent_id: &str,
     root_index: i64,
+    charset: LegacyCharset,
 ) -> Result<()> {
-    let local_path = base_path.join(relative_path);
-    let file_name = local_path
-        .file_name()
-        .and_then(|n| n.to_str())
+    let local_path = sync_path::local_path(base_path, relative_path, charset);
+    // The Box name comes from the sync key, which is always valid UTF-8 (a
+    // legacy-charset name on disk has already been decoded into it).
+    let file_name = relative_path
+        .rsplit('/')
+        .next()
+        .filter(|n| !n.is_empty())
         .context("Invalid file name")?;
 
     let local_sha1 = hash::compute_sha1(&local_path).await?;
@@ -64,19 +69,17 @@ pub async fn upload_version_and_record(
     client: &BoxClient,
     pool: &SqlitePool,
     relative_path: &str,
-    base_path: &Path,
+    local_path: &Path,
     file_id: &str,
     etag: Option<&str>,
     root_index: i64,
 ) -> Result<()> {
-    let local_path = base_path.join(relative_path);
-
-    let local_sha1 = hash::compute_sha1(&local_path).await?;
-    let local_meta = tokio::fs::metadata(&local_path).await?;
+    let local_sha1 = hash::compute_sha1(local_path).await?;
+    let local_meta = tokio::fs::metadata(local_path).await?;
     let local_mtime = file_mtime_rfc3339(&local_meta)?;
 
     let remote_file = client
-        .upload_new_version(file_id, etag, &local_path, Some(&local_mtime))
+        .upload_new_version(file_id, etag, local_path, Some(&local_mtime))
         .await
         .with_context(|| format!("Failed to upload new version of {relative_path}"))?;
 

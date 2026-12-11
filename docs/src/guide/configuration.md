@@ -33,6 +33,7 @@ remote_trash_days = 30
 | `general.local_debounce_ms` | 2000 | Debounce delay for local filesystem events |
 | `general.max_concurrent_transfers` | 4 | Maximum concurrent uploads/downloads |
 | `general.db_path` | auto | Custom path for the SQLite database file |
+| `general.legacy_filename_charset` | `latin1` | Charset of local file names that are not valid UTF-8 (see below) |
 | `auth.client_id` | *built-in* | Box app client ID (optional with release builds) |
 | `auth.client_secret` | *built-in* | Box app client secret (optional with release builds) |
 | `auth.redirect_port` | 8080 | Local OAuth callback server port |
@@ -58,6 +59,23 @@ When a file is moved to the Box.com Trash Bin (i.e. deleted in the Box web UI or
 - The path can be absolute or relative to `local_path`. When it falls inside the sync tree, it is automatically excluded from syncing.
 - Trashed files are organized in date-stamped subdirectories (e.g. `.trash/2026-02-19/report.pdf`).
 - After `remote_trash_days` (default 30), trashed files are permanently deleted at the end of the next sync cycle.
+
+### Non-UTF-8 file names
+
+Box stores file names in UTF-8. A local name that is not valid UTF-8 (for
+example `T\334V.pdf`, written in Latin-1 by a Samba server with
+`unix charset = ISO-8859-15`) is read in the charset set by
+`general.legacy_filename_charset` and uploaded under its UTF-8 form
+(`TÜV.pdf`). The local file keeps its original name, and later changes,
+downloads and deletions apply to that same file.
+
+- `latin1`: ISO-8859-1 (default).
+- `iso-8859-15`: Latin-9, which has `€`, `Š`, `š`, `Ž`, `ž`, `Œ`, `œ` and `Ÿ` in place of eight Latin-1 symbols.
+- `windows-1252`: Windows Western European.
+
+Files that boxyncd downloads from Box are always written with UTF-8 names. If a
+folder holds the same name both in UTF-8 and in the legacy charset, boxyncd
+syncs the UTF-8 one, skips the other, and logs a warning.
 
 ### Custom Box App (optional)
 
