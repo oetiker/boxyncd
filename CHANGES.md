@@ -4,11 +4,18 @@
 
 ### New
 
+### Changed
+
+### Fixed
+
+## 0.9.0 - 2026-12-14
+
+### New
+
 - A `[[sync]]` root can set `filter_file`, the name of a file in the shared folder where its users list what syncs with `INC` and `EXC` lines. boxyncd writes a report next to it that shows how much data the rules select, and the root syncs nothing until the key from the report is added to the file as a `CNF` line. A key from a report older than 7 days is refused.
 - `[[sync]]` roots take `include` patterns, default `["*"]`. A path syncs if it matches an `include` pattern and no `exclude` pattern.
 - `boxyncd status` shows `filter: ACTIVE (key …, confirmed …)` or `filter: WAITING for confirmation in <path>` for each root with a `filter_file`, and `boxyncd sync-now` processes the filter files first.
 - Local file names that are not valid UTF-8 (for example Latin-1 names on an old Samba share) now sync to Box under their UTF-8 form, and the local file keeps its name. Before, such a file never uploaded and the log repeated `Cannot open … No such file or directory` on every sync. The new `general.legacy_filename_charset` setting selects `latin1` (default), `iso-8859-15` or `windows-1252`.
-
 ### Changed
 
 - `exclude` patterns with a folder in front of `**`, such as `node_modules/**`, now match only at the top of the sync folder. Use `node_modules` or `**/node_modules/**` to match at any depth. `*` no longer matches across `/`, so `a*b` no longer excludes `a/x/b`.
