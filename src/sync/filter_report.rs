@@ -197,6 +197,8 @@ pub struct ReportInput<'a> {
     pub cnf_was_present: bool,
     /// The CNF line in the file is a key that expired.
     pub stale: bool,
+    /// Rules were confirmed at some earlier time, so syncing goes on with them.
+    pub has_confirmed: bool,
 }
 
 /// Binary units with one decimal, followed by the exact byte count.
@@ -218,9 +220,10 @@ pub fn human_bytes(n: u64) -> String {
 }
 
 fn counts_line(out: &mut String, label: &str, c: &Counts) {
+    let unit = if c.files == 1 { "file " } else { "files" };
     let _ = writeln!(
         out,
-        "  {label:<40}{:>9} files   {}",
+        "  {label:<40}{:>9} {unit}   {}",
         c.files,
         human_bytes(c.bytes)
     );
@@ -249,16 +252,27 @@ pub fn render(input: &ReportInput) -> String {
             let _ = writeln!(out, "These rules are in use.");
         }
         ReportStatus::NotActive => {
-            let _ = writeln!(
-                out,
-                "These rules are not in use yet. Syncing continues with the last confirmed rules."
-            );
+            let _ = if input.has_confirmed {
+                writeln!(
+                    out,
+                    "These rules are not in use yet. Syncing continues with the last confirmed rules."
+                )
+            } else {
+                writeln!(out, "Nothing is synced until you confirm these rules.")
+            };
         }
         ReportStatus::Errors => {
-            let _ = writeln!(
-                out,
-                "The file has errors and is not in use. Syncing continues with the last confirmed rules."
-            );
+            let _ = if input.has_confirmed {
+                writeln!(
+                    out,
+                    "The file has errors and is not in use. Syncing continues with the last confirmed rules."
+                )
+            } else {
+                writeln!(
+                    out,
+                    "The file has errors and is not in use. Nothing is synced until you confirm working rules."
+                )
+            };
         }
     }
 
@@ -372,7 +386,7 @@ pub fn render(input: &ReportInput) -> String {
             } else if input.cnf_was_present {
                 let _ = writeln!(
                     out,
-                    "The file has a CNF line that does not match these rules. Delete that CNF line, save, wait for the new report, then add its CNF line again."
+                    "The file already had a CNF line when this report was built. The key must be added after you have read this report. Delete the CNF line, save, wait for the new report, then add its CNF line again."
                 );
             } else {
                 let _ = writeln!(
@@ -550,6 +564,7 @@ mod tests {
             key,
             cnf_was_present: false,
             stale: false,
+            has_confirmed: true,
         }
     }
 
@@ -625,12 +640,64 @@ mod tests {
             Some("abc123"),
         );
         input.cnf_was_present = true;
-        assert!(
-            render(&input)
-                .contains("Delete that CNF line, save, wait for the new report, then add")
-        );
+        assert!(render(&input).contains("already had a CNF line when this report was built"));
+        assert!(render(&input).contains("Delete the CNF line, save, wait for the new report"));
         input.stale = true;
         assert!(render(&input).contains("expired after 7 days"));
+    }
+
+    #[test]
+    fn render_uses_singular_for_one_file() {
+        let rules = FilterRules::default();
+        let mut data = some_data();
+        data.total = c(1, 5);
+        data.upload = c(2, 5);
+        data.per_top.insert("Docs".into(), c(1, 5));
+        let text = render(&sample(
+            ReportStatus::Active,
+            Some(&data),
+            &rules,
+            &[],
+            None,
+        ));
+        let total = text
+            .lines()
+            .find(|l| l.contains("Files that will be synced"))
+            .unwrap();
+        let up = text
+            .lines()
+            .find(|l| l.contains("will be uploaded"))
+            .unwrap();
+        assert!(total.contains("1 file "), "{total}");
+        assert!(!total.contains("1 files"), "{total}");
+        assert!(up.contains("2 files"), "{up}");
+        let docs = text
+            .lines()
+            .find(|l| l.trim_start().starts_with("Docs"))
+            .unwrap();
+        assert!(docs.contains("1 file "), "{docs}");
+        // Both forms keep the byte count in the same column.
+        assert_eq!(total.find("5 B"), up.find("5 B"));
+    }
+
+    #[test]
+    fn render_without_confirmed_rules_says_nothing_is_synced() {
+        let rules = FilterRules::default();
+        let data = some_data();
+        let mut input = sample(ReportStatus::NotActive, Some(&data), &rules, &[], Some("k"));
+        input.has_confirmed = false;
+        let text = render(&input);
+        assert!(
+            text.contains("Nothing is synced until you confirm these rules."),
+            "{text}"
+        );
+        assert!(!text.contains("Syncing continues"), "{text}");
+        input.has_confirmed = true;
+        let text = render(&input);
+        assert!(
+            text.contains("Syncing continues with the last confirmed rules."),
+            "{text}"
+        );
     }
 
     #[test]

@@ -176,7 +176,8 @@ impl SyncEngine {
         let activation = filter::decide_activation(&parsed, &key, last_report(&st).as_ref(), now);
 
         let mut confirmed_key = st.confirmed_key.clone();
-        if activation == Activation::Activate {
+        let activated = activation == Activation::Activate;
+        if activated {
             state::confirm_filter(
                 &self.pool,
                 root_index,
@@ -187,7 +188,15 @@ impl SyncEngine {
             .await?;
             confirmed_key = Some(key.clone());
             tracing::info!(root = %root.local_path.display(), key = %key, "filter rules confirmed");
-            self.untrack_outside_filter(root_index).await?;
+            // The activation is committed. A failing walk must not undo it
+            // or make the next call activate again.
+            if let Err(e) = self.untrack_outside_filter(root_index).await {
+                tracing::error!(
+                    root = %root.local_path.display(),
+                    error = %e,
+                    "cannot drop entries outside the confirmed filter"
+                );
+            }
         }
 
         let status = if !parsed.errors.is_empty() {
@@ -199,30 +208,48 @@ impl SyncEngine {
         } else {
             ReportStatus::NotActive
         };
-        let data = match status {
-            ReportStatus::Errors => None,
-            _ => Some(self.report_data(root_index, &parsed.rules).await?),
-        };
         let reported_key = (status != ReportStatus::Errors).then_some(key.as_str());
-        let text = filter_report::render(&ReportInput {
-            status,
-            generated_at: now,
-            root: &root.local_path,
-            filter_rel: &filter_rel,
-            data: data.as_ref(),
-            rules: &parsed.rules,
-            errors: &parsed.errors,
-            key: reported_key,
-            cnf_was_present: parsed.cnf.is_some(),
-            stale: activation == Activation::Stale,
-        });
-        tokio::fs::write(&report_path, text)
-            .await
-            .with_context(|| format!("Failed to write {}", report_path.display()))?;
-        adopt_owner(
-            &report_path,
-            filter_path.parent().unwrap_or(&root.local_path),
-        );
+        let data = match status {
+            ReportStatus::Errors => Some(None),
+            _ => match self.report_data(root_index, &parsed.rules).await {
+                Ok(d) => Some(Some(d)),
+                Err(e) if activated => {
+                    tracing::error!(
+                        root = %root.local_path.display(),
+                        error = %e,
+                        "cannot build the filter report"
+                    );
+                    None
+                }
+                Err(e) => return Err(e),
+            },
+        };
+        if let Some(data) = data {
+            let text = filter_report::render(&ReportInput {
+                status,
+                generated_at: now,
+                root: &root.local_path,
+                filter_rel: &filter_rel,
+                data: data.as_ref(),
+                rules: &parsed.rules,
+                errors: &parsed.errors,
+                key: reported_key,
+                cnf_was_present: parsed.cnf.is_some(),
+                stale: activation == Activation::Stale,
+                has_confirmed: confirmed_key.is_some(),
+            });
+            match tokio::fs::write(&report_path, text).await {
+                Ok(()) => adopt_owner(
+                    &report_path,
+                    filter_path.parent().unwrap_or(&root.local_path),
+                ),
+                Err(e) => tracing::error!(
+                    path = %report_path.display(),
+                    error = %e,
+                    "cannot write the filter report"
+                ),
+            }
+        }
         state::record_report(
             &self.pool,
             root_index,
@@ -232,9 +259,7 @@ impl SyncEngine {
             &now.to_rfc3339(),
         )
         .await?;
-        Ok(FilterOutcome {
-            activated: activation == Activation::Activate,
-        })
+        Ok(FilterOutcome { activated })
     }
 
     /// Forget the database entries that the confirmed filter no longer
@@ -522,6 +547,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn report_write_failure_keeps_activation() {
+        let f = Fixture::new(FILTER).await;
+        f.write("a.txt", "a");
+        f.engine.prepare_filters().await.unwrap();
+        f.write(FILTER, "INC a.txt\n");
+        assert!(!f.process().await);
+        let key = f.key("INC a.txt");
+        // The report path becomes a folder, so the report cannot be written.
+        std::fs::remove_file(f.path(REPORT)).unwrap();
+        std::fs::create_dir(f.path(REPORT)).unwrap();
+        f.write(FILTER, &format!("INC a.txt\nCNF {key}\n"));
+        assert!(f.process().await);
+        let st = f.state().await.unwrap();
+        assert_eq!(st.confirmed_key.as_deref(), Some(key.as_str()));
+        assert!(matches!(f.local_filter().await, RootFilter::Ready(_)));
+        // The same file text is not processed (and activated) again.
+        assert!(!f.process().await);
+    }
+
+    #[tokio::test]
     async fn cnf_written_with_rules_does_not_activate() {
         let f = Fixture::new(FILTER).await;
         f.engine.prepare_filters().await.unwrap();
@@ -531,7 +576,10 @@ mod tests {
         assert!(matches!(f.local_filter().await, RootFilter::Waiting));
         let report = f.report();
         assert!(report.starts_with("STATUS: NOT ACTIVE"), "{report}");
-        assert!(report.contains("Delete that CNF line"), "{report}");
+        assert!(
+            report.contains("The file already had a CNF line"),
+            "{report}"
+        );
     }
 
     #[tokio::test]
