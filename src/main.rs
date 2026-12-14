@@ -140,8 +140,9 @@ enum LocalChangeKind {
 
 /// Classify a local change event. The alert file and the filter report are
 /// ignored, the root's filter file is reported as such. Anything else is
-/// checked for being just an echo (e.g. from our own downloads). That check uses the inode change time (ctime) — it cannot be set
-/// by user-space, so if ctime predates the last sync the file is truly unchanged.
+/// checked for being just an echo (for example from our own downloads).
+/// That check uses the inode change time (ctime): user space cannot set it,
+/// so if ctime predates the last sync the file is truly unchanged.
 async fn check_local_change(
     pool: &sqlx::SqlitePool,
     cfg: &config::Config,
@@ -356,6 +357,9 @@ async fn main() -> Result<()> {
             // events per action (thumbnail generation, indexing, etc.).
             let mut pending_remote: std::collections::HashMap<(usize, String), sync::RemoteEvent> =
                 std::collections::HashMap::new();
+            // Roots whose watcher lost events; they get a full sync.
+            let mut pending_rescan: std::collections::BTreeSet<usize> =
+                std::collections::BTreeSet::new();
 
             let mut sync_timer = tokio::time::interval(std::time::Duration::from_secs(interval));
             sync_timer.tick().await; // consume the initial instant tick
@@ -366,7 +370,9 @@ async fn main() -> Result<()> {
                 std::collections::HashSet::new();
 
             loop {
-                let has_pending = !pending_local.is_empty() || !pending_remote.is_empty();
+                let has_pending = !pending_local.is_empty()
+                    || !pending_remote.is_empty()
+                    || !pending_rescan.is_empty();
                 tokio::select! {
                     _ = tokio::signal::ctrl_c() => {
                         tracing::info!("received SIGINT, shutting down");
@@ -382,6 +388,10 @@ async fn main() -> Result<()> {
 
                     // Local change detected — check if the file actually changed
                     Some(change) = local_rx.recv() => {
+                        if change.rescan {
+                            pending_rescan.insert(change.root_index);
+                            continue;
+                        }
                         match check_local_change(&pool, &cfg, &change).await {
                             LocalChangeKind::Path(relative_path) => {
                                 tracing::debug!(
@@ -505,6 +515,25 @@ async fn main() -> Result<()> {
                     // Short delay to batch incremental changes, then process per-file
                     _ = tokio::time::sleep(std::time::Duration::from_millis(500)),
                         if has_pending => {
+                        // A full sync of a root covers its pending local changes.
+                        for root_index in std::mem::take(&mut pending_rescan) {
+                            pending_local.retain(|(r, _)| *r != root_index);
+                            tracing::info!(root_index, "full sync after lost watcher events");
+                            match engine.sync_one_root(root_index as i64).await {
+                                Ok(outcome) => {
+                                    if outcome.modified_remote {
+                                        suppressed_remote.insert(root_index);
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::error!(
+                                        root_index,
+                                        error = %e,
+                                        "full sync after lost watcher events failed"
+                                    );
+                                }
+                            }
+                        }
                         let mut local_items: Vec<(usize, String)> = pending_local.drain().collect();
                         // Sort by path depth so parent directories are processed
                         // before their children (avoids "parent not found" errors).
@@ -1093,6 +1122,7 @@ mod tests {
             let change = sync::local_watcher::LocalChange {
                 root_index: 0,
                 path: dir.path().join(rel),
+                rescan: false,
             };
             check_local_change(&pool, &cfg, &change).await
         };

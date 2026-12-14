@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use notify::EventKind;
-use notify_debouncer_full::{DebounceEventResult, Debouncer, NoCache, new_debouncer_opt};
+use notify::{EventKind, EventKindMask};
+use notify_debouncer_full::{Config, DebounceEventResult, Debouncer, NoCache, new_debouncer_opt};
 use tokio::sync::mpsc;
 
 /// A change event from the local filesystem watcher.
@@ -13,12 +13,16 @@ pub struct LocalChange {
     pub root_index: usize,
     /// Absolute path of the changed file/directory.
     pub path: PathBuf,
+    /// The watcher lost events for this root: only a full sync of the
+    /// root finds the changes. `path` is the root itself.
+    pub rescan: bool,
 }
 
 /// Whether an event can mean a change on disk. Reading a file or listing a
 /// folder fires `Access` events (open, close without write); they change
 /// nothing and must not start sync work. A close after writing is kept: it
-/// marks the end of a write.
+/// marks the end of a write. The watcher does not ask for the others, but a
+/// backend that filters in user space may still pass some through.
 fn is_change(kind: &EventKind) -> bool {
     use notify::event::{AccessKind, AccessMode};
     match kind {
@@ -53,31 +57,22 @@ pub fn start_local_watchers(
     let tx_clone = tx.clone();
     let root_map_clone = root_map.clone();
 
-    // NoCache: inotify pairs renames itself; a file id cache would walk
-    // every sync root at start-up.
+    // Without ACCESS_OPEN and ACCESS_CLOSE_NOWRITE, inotify is not even
+    // asked for the events a read fires. NoCache: inotify pairs renames
+    // itself; a file id cache would walk every sync root at start-up.
+    let config = Config::default()
+        .with_timeout(Duration::from_millis(debounce_ms))
+        .with_notify_config(
+            notify::Config::default()
+                .with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE),
+        );
     let mut debouncer = new_debouncer_opt(
-        Duration::from_millis(debounce_ms),
-        None,
+        config,
         move |result: DebounceEventResult| match result {
             Ok(events) => {
                 for event in events {
-                    if event.need_rescan() {
-                        tracing::warn!(
-                            "local watcher lost events; the next full sync picks up the changes"
-                        );
-                        continue;
-                    }
-                    if !is_change(&event.kind) {
-                        continue;
-                    }
-                    // A rename carries both the old and the new path.
-                    for path in &event.paths {
-                        if let Some(root_index) = find_root_for_path(path, &root_map_clone) {
-                            let _ = tx_clone.send(LocalChange {
-                                root_index,
-                                path: path.clone(),
-                            });
-                        }
+                    for change in changes_for(&event, &root_map_clone) {
+                        let _ = tx_clone.send(change);
                     }
                 }
             }
@@ -88,7 +83,6 @@ pub fn start_local_watchers(
             }
         },
         NoCache,
-        notify::Config::default(),
     )
     .context("Failed to create file watcher")?;
 
@@ -113,6 +107,43 @@ pub struct WatcherHandle {
     _debouncer: Debouncer<notify::RecommendedWatcher, NoCache>,
 }
 
+/// The changes one debounced event stands for.
+fn changes_for(event: &notify::Event, roots: &[(usize, PathBuf)]) -> Vec<LocalChange> {
+    if event.need_rescan() {
+        // Lost events: rescan the roots named by the event, all without one.
+        let hit: Vec<usize> = event
+            .paths
+            .iter()
+            .filter_map(|p| find_root_for_path(p, roots))
+            .collect();
+        tracing::warn!(roots = ?hit, "local watcher lost events, running a full sync");
+        return roots
+            .iter()
+            .filter(|(i, _)| hit.is_empty() || hit.contains(i))
+            .map(|(root_index, path)| LocalChange {
+                root_index: *root_index,
+                path: path.clone(),
+                rescan: true,
+            })
+            .collect();
+    }
+    if !is_change(&event.kind) {
+        return Vec::new();
+    }
+    // A rename carries both the old and the new path.
+    event
+        .paths
+        .iter()
+        .filter_map(|path| {
+            find_root_for_path(path, roots).map(|root_index| LocalChange {
+                root_index,
+                path: path.clone(),
+                rescan: false,
+            })
+        })
+        .collect()
+}
+
 /// Find which sync root a given path belongs to.
 fn find_root_for_path(path: &Path, roots: &[(usize, PathBuf)]) -> Option<usize> {
     roots
@@ -124,17 +155,6 @@ fn find_root_for_path(path: &Path, roots: &[(usize, PathBuf)]) -> Option<usize> 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Wait for the next change, at most `ms` milliseconds.
-    async fn next_change(
-        rx: &mut mpsc::UnboundedReceiver<LocalChange>,
-        ms: u64,
-    ) -> Option<LocalChange> {
-        tokio::time::timeout(Duration::from_millis(ms), rx.recv())
-            .await
-            .ok()
-            .flatten()
-    }
 
     #[test]
     fn reads_are_not_changes() {
@@ -170,29 +190,83 @@ mod tests {
         assert!(is_change(&EventKind::Other));
     }
 
+    #[test]
+    fn lost_events_ask_for_a_rescan_of_every_root() {
+        let roots = vec![(0, PathBuf::from("/a")), (1, PathBuf::from("/b"))];
+        let event = notify::Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
+        let got: Vec<(usize, PathBuf, bool)> = changes_for(&event, &roots)
+            .into_iter()
+            .map(|c| (c.root_index, c.path, c.rescan))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (0, PathBuf::from("/a"), true),
+                (1, PathBuf::from("/b"), true)
+            ]
+        );
+
+        // A rescan for a path inside one root concerns that root only.
+        let event = notify::Event::new(EventKind::Other)
+            .set_flag(notify::event::Flag::Rescan)
+            .add_path(PathBuf::from("/b/x"));
+        let got: Vec<usize> = changes_for(&event, &roots)
+            .into_iter()
+            .map(|c| c.root_index)
+            .collect();
+        assert_eq!(got, [1]);
+
+        // A rename gives both paths.
+        let event = notify::Event::new(EventKind::Modify(notify::event::ModifyKind::Name(
+            notify::event::RenameMode::Both,
+        )))
+        .add_path(PathBuf::from("/a/x"))
+        .add_path(PathBuf::from("/a/y"));
+        let got: Vec<(PathBuf, bool)> = changes_for(&event, &roots)
+            .into_iter()
+            .map(|c| (c.path, c.rescan))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (PathBuf::from("/a/x"), false),
+                (PathBuf::from("/a/y"), false)
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn reading_fires_no_event_writing_does() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        let file = root.join("a.txt");
-        std::fs::write(&file, b"hello").unwrap();
+        let read = root.join("read.txt");
+        let written = root.join("written.txt");
+        std::fs::write(&read, b"hello").unwrap();
         std::fs::create_dir(root.join("sub")).unwrap();
 
         let (mut rx, _handle) = start_local_watchers(&[(0, root.clone())], 100).unwrap();
 
-        // Plain reads: open, read and close a file, list folders.
-        assert_eq!(std::fs::read(&file).unwrap(), b"hello");
+        // Plain reads: open, read and close a file, list folders. Then a
+        // write, whose event arrives in the same or a later batch.
+        assert_eq!(std::fs::read(&read).unwrap(), b"hello");
         let _ = std::fs::read_dir(&root).unwrap().count();
         let _ = std::fs::read_dir(root.join("sub")).unwrap().count();
-        let got = next_change(&mut rx, 1000).await;
-        assert!(got.is_none(), "a read fired {got:?}");
+        std::fs::write(&written, b"new").unwrap();
 
-        // A write is still seen.
-        std::fs::write(&file, b"changed").unwrap();
-        let got = next_change(&mut rx, 3000)
-            .await
-            .expect("no event for a write");
-        assert_eq!(got.root_index, 0);
-        assert_eq!(got.path, file);
+        let mut seen = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while !seen.contains(&written) {
+            let change = tokio::time::timeout_at(deadline, rx.recv())
+                .await
+                .expect("no event for the write")
+                .unwrap();
+            assert_eq!(change.root_index, 0);
+            assert!(!change.rescan);
+            seen.push(change.path);
+        }
+        while let Ok(change) = rx.try_recv() {
+            seen.push(change.path);
+        }
+        assert!(seen.iter().all(|p| p == &written), "a read fired: {seen:?}");
     }
 }
