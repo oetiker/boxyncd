@@ -1438,6 +1438,12 @@ impl SyncEngine {
         let root = &self.config.sync[root_index as usize];
         let base_path = &root.local_path;
 
+        // Vanished-root gate before any Box call or local write: with the
+        // root unmounted every tracked entry reads as deleted locally.
+        if !self.targeted_guard(root_index).await? {
+            return Ok(SyncOutcome::default());
+        }
+
         // 1. Determine relative_path
         let relative_path = if let Some(ref box_id) = event.box_id
             && let Some(db) = state::get_by_box_id(&self.pool, root_index, box_id).await?
@@ -3042,6 +3048,62 @@ mod guard_tests {
             parent_id: Some("123".into()),
         };
         assert!(engine.sync_remote_change(0, &ev).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn remote_event_on_suspended_root_does_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        let pool = mem_pool().await;
+        tokio::fs::write(root.path().join("f.txt"), b"f")
+            .await
+            .unwrap();
+        let mut e = entry("f.txt");
+        e.sync_root_index = 0;
+        e.box_id = Some("b1".into());
+        state::upsert(&pool, &e).await.unwrap();
+        state::suspend(&pool, 0, "test").await.unwrap();
+        let engine = targeted_engine(root.path(), tokens.path(), &["*"], &[], pool.clone());
+        for event_type in ["ITEM_UPLOAD", "ITEM_TRASH"] {
+            let ev = super::RemoteEvent {
+                event_type: event_type.into(),
+                box_id: Some("b1".into()),
+                name: Some("f.txt".into()),
+                parent_id: Some("123".into()),
+            };
+            let out = engine.sync_remote_change(0, &ev).await;
+            assert!(
+                out.is_ok(),
+                "{event_type}: a suspended root must not act: {out:?}"
+            );
+        }
+        assert!(root.path().join("f.txt").is_file());
+        assert_eq!(state::get_all_for_root(&pool, 0).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn remote_event_on_unmounted_root_suspends_it() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        let pool = mem_pool().await;
+        for i in 0..3 {
+            let mut e = entry(&format!("d{i}/f.txt"));
+            e.sync_root_index = 0;
+            e.box_id = Some(format!("b{i}"));
+            state::upsert(&pool, &e).await.unwrap();
+        }
+        let engine = targeted_engine(root.path(), tokens.path(), &["*"], &[], pool.clone());
+        let ev = super::RemoteEvent {
+            event_type: "ITEM_UPLOAD".into(),
+            box_id: Some("b0".into()),
+            name: Some("f.txt".into()),
+            parent_id: Some("123".into()),
+        };
+        let out = engine.sync_remote_change(0, &ev).await;
+        assert!(out.is_ok(), "an unmounted root must not reach Box: {out:?}");
+        assert!(state::is_suspended(&pool, 0).await.unwrap());
+        let left: Vec<_> = std::fs::read_dir(root.path()).unwrap().collect();
+        assert!(left.is_empty(), "the empty mount point got {left:?}");
     }
 
     #[tokio::test]
