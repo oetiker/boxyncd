@@ -128,9 +128,7 @@ impl SyncEngine {
         // looks like a mount point whose file system is not mounted. Writing
         // there would make the later mount fail, and a folder made for the
         // filter file must not look like content to the vanished-root guard.
-        if !state::get_all_for_root(&self.pool, root_index)
-            .await?
-            .is_empty()
+        if state::count_for_root(&self.pool, root_index).await? > 0
             && !holds_more_than_control_files(
                 &root.local_path,
                 &PathFilter::new(root, Side::Local),

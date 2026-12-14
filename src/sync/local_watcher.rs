@@ -140,7 +140,11 @@ impl WatcherHandle {
                     tracing::info!(root = %path.display(), "watching for local changes again");
                 }
                 Err(e) => {
-                    tracing::warn!(root = %path.display(), error = %e, "cannot watch the sync root again");
+                    tracing::warn!(
+                        root = %path.display(),
+                        error = %e,
+                        "cannot watch the sync root again"
+                    );
                 }
             }
         }

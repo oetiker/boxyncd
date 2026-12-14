@@ -1801,7 +1801,7 @@ impl SyncEngine {
                     // old Box ID. A changed file inside is uploaded into a
                     // new folder on Box; unsynced files alone do not bring it
                     // back there.
-                    tracing::info!(path = %rel, "folder kept: it holds files boxyncd does not sync");
+                    tracing::info!(path = %rel, "folder kept: it still holds files");
                 }
                 Err(e) => {
                     return Err(e)
@@ -1868,7 +1868,7 @@ impl SyncEngine {
     /// empty. Entries that are back on the local disk are left alone. Last,
     /// the folder itself goes if it is empty. A file Box refuses to delete
     /// keeps its DB entry; an item already gone on Box loses it, and so does
-    /// a folder kept because it holds files boxyncd does not sync.
+    /// a folder kept because it still holds files.
     pub(crate) async fn delete_remote_dir(
         &self,
         root_index: i64,
@@ -1908,7 +1908,7 @@ impl SyncEngine {
                 DeleteFailure::NotEmpty => {
                     // No longer tracked: the next sync does not retry, and
                     // unsynced files alone do not bring the folder back locally.
-                    tracing::info!(path = %path, "folder kept on Box: it holds files boxyncd does not sync");
+                    tracing::info!(path = %path, "folder kept on Box: it still holds files");
                 }
                 // A folder delete carries no If-Match, so Box never answers
                 // it with an etag mismatch.
@@ -1959,7 +1959,7 @@ impl SyncEngine {
                     return Ok(false);
                 }
                 DeleteFailure::NotEmpty => {
-                    tracing::info!(path = %rel, "folder kept on Box: it holds files boxyncd does not sync");
+                    tracing::info!(path = %rel, "folder kept on Box: it still holds files");
                     false
                 }
                 DeleteFailure::Modified => {
@@ -2267,10 +2267,12 @@ fn action_path(action: &SyncAction) -> Option<&str> {
 }
 
 /// Write the alert breadcrumb into `base_path` only if that folder exists and
-/// holds content other than boxyncd's own control files. Never creates it: on fugu (2026-12-05) the ZFS dataset holding the root was not
-/// mounted, and creating the root on the bare mount point made it non-empty,
-/// so `zfs mount` of the real dataset failed. An existing but empty mount
-/// point is just as unmounted, so the same holds for it. Returns true if written.
+/// holds content other than boxyncd's own control files. Never creates it:
+/// on fugu (2026-12-05) the ZFS dataset holding the root was not mounted,
+/// and creating the root on the bare mount point made it non-empty, so
+/// `zfs mount` of the real dataset failed. An existing but empty mount
+/// point is just as unmounted, so the same holds for it. Returns true if
+/// written.
 async fn write_local_alert(
     base_path: &Path,
     body: &str,

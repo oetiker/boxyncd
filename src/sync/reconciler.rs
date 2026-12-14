@@ -157,8 +157,11 @@ pub fn reconcile(
     // Re-uploads of files deleted on Box run after the deletes: when their
     // folder was deleted on Box too, its delete drops the folder's DB entry
     // first, so the upload creates the folder anew instead of targeting the
-    // deleted one.
+    // deleted one. A new file in such a folder waits for the same reason.
     let mut reuploads: Vec<SyncAction> = Vec::new();
+    // Paths deleted on Box (their DeleteLocal is queued). Parents sort
+    // before their children, so a folder is in here before its files.
+    let mut deleted_on_box: HashSet<&str> = HashSet::new();
 
     for path in sorted_paths {
         if is_alert_path(path) {
@@ -170,9 +173,16 @@ pub fn reconcile(
 
         match reconcile_entry(path, local, remote, db) {
             Some(a @ (SyncAction::DeleteLocal { .. } | SyncAction::DeleteRemote { .. })) => {
+                if matches!(a, SyncAction::DeleteLocal { .. }) {
+                    deleted_on_box.insert(path);
+                }
                 deletes.push((path, a));
             }
-            Some(a @ SyncAction::Upload { .. }) if db.is_some() => reuploads.push(a),
+            Some(a @ SyncAction::Upload { .. })
+                if db.is_some() || in_folder_of(path, &deleted_on_box) =>
+            {
+                reuploads.push(a)
+            }
             Some(a) => actions.push(a),
             None => {}
         }
@@ -183,6 +193,12 @@ pub fn reconcile(
     actions.extend(deletes.into_iter().map(|(_, a)| a));
     actions.extend(reuploads);
     actions
+}
+
+/// Whether an ancestor folder of `path` is in `folders`.
+fn in_folder_of(path: &str, folders: &HashSet<&str>) -> bool {
+    path.match_indices('/')
+        .any(|(i, _)| folders.contains(&path[..i]))
 }
 
 /// Drop folders that exist on one side only, are not tracked, and hold only
@@ -724,6 +740,45 @@ mod tests {
             [
                 SyncAction::DeleteLocal {
                     relative_path: "d".into()
+                },
+                SyncAction::Upload {
+                    relative_path: "d/t.txt".into(),
+                    parent_id: String::new()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn new_file_in_folder_deleted_on_box_uploads_after_the_folder_delete() {
+        // Box deleted folder d; locally d/t.txt changed and d/n.txt is new.
+        let local = vec![
+            local_dir("d"),
+            local_file("d/n.txt", "n"),
+            local_file("d/t.txt", "new"),
+        ];
+        let db = vec![
+            SyncEntry {
+                entry_type: "folder".to_string(),
+                local_sha1: None,
+                remote_sha1: None,
+                ..db_entry("d", "", "", "fd")
+            },
+            SyncEntry {
+                box_parent_id: Some("fd".to_string()),
+                ..db_entry("d/t.txt", "old", "old", "ft")
+            },
+        ];
+        let actions = reconcile(&local, &[], &db);
+        assert_eq!(
+            actions,
+            [
+                SyncAction::DeleteLocal {
+                    relative_path: "d".into()
+                },
+                SyncAction::Upload {
+                    relative_path: "d/n.txt".into(),
+                    parent_id: String::new()
                 },
                 SyncAction::Upload {
                     relative_path: "d/t.txt".into(),
