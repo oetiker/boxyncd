@@ -1,6 +1,7 @@
 pub mod conflict;
 mod downloader;
 pub mod filter;
+mod filter_report;
 pub mod local_watcher;
 pub mod reconciler;
 pub mod remote_watcher;
