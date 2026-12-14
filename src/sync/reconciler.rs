@@ -154,6 +154,11 @@ pub fn reconcile(
     // Deletes run after everything else and deepest first, so a folder is
     // only removed after the entries inside it.
     let mut deletes: Vec<(&str, SyncAction)> = Vec::new();
+    // Re-uploads of files deleted on Box run after the deletes: when their
+    // folder was deleted on Box too, its delete drops the folder's DB entry
+    // first, so the upload creates the folder anew instead of targeting the
+    // deleted one.
+    let mut reuploads: Vec<SyncAction> = Vec::new();
 
     for path in sorted_paths {
         if is_alert_path(path) {
@@ -167,6 +172,7 @@ pub fn reconcile(
             Some(a @ (SyncAction::DeleteLocal { .. } | SyncAction::DeleteRemote { .. })) => {
                 deletes.push((path, a));
             }
+            Some(a @ SyncAction::Upload { .. }) if db.is_some() => reuploads.push(a),
             Some(a) => actions.push(a),
             None => {}
         }
@@ -175,6 +181,7 @@ pub fn reconcile(
     // Stable sort: equal depths keep their path order.
     deletes.sort_by_key(|(path, _)| std::cmp::Reverse(path.matches('/').count()));
     actions.extend(deletes.into_iter().map(|(_, a)| a));
+    actions.extend(reuploads);
     actions
 }
 
@@ -343,10 +350,12 @@ pub fn reconcile_entry(
         (Some(l), None, Some(d)) => {
             // Deleted remotely, still local.
             if !l.is_dir && l.sha1.as_deref() != d.local_sha1.as_deref() {
-                // Local was modified — local wins, re-upload.
+                // Local was modified — local wins, re-upload. The parent is
+                // resolved when the upload runs: the Box folder recorded in
+                // the DB may have been deleted along with the file.
                 Some(SyncAction::Upload {
                     relative_path: path.to_string(),
-                    parent_id: d.box_parent_id.clone().unwrap_or_default(),
+                    parent_id: String::new(),
                 })
             } else {
                 // Local unchanged — propagate the delete.
@@ -688,6 +697,40 @@ mod tests {
             "{actions:?}"
         );
         assert!(pos("b") < pos("e") && pos("e") < pos("d") && pos("a") < pos("d"));
+    }
+
+    #[test]
+    fn changed_file_in_folder_deleted_on_box_uploads_after_the_folder_delete() {
+        // Box deleted folder d; locally d/t.txt changed since the last sync.
+        let local = vec![local_dir("d"), local_file("d/t.txt", "new")];
+        let db = vec![
+            SyncEntry {
+                entry_type: "folder".to_string(),
+                local_sha1: None,
+                remote_sha1: None,
+                ..db_entry("d", "", "", "fd")
+            },
+            SyncEntry {
+                box_parent_id: Some("fd".to_string()),
+                ..db_entry("d/t.txt", "old", "old", "ft")
+            },
+        ];
+        let actions = reconcile(&local, &[], &db);
+        // The folder delete runs first and drops the entry of the deleted
+        // folder; the upload then resolves its parent anew instead of using
+        // the deleted Box folder "fd".
+        assert_eq!(
+            actions,
+            [
+                SyncAction::DeleteLocal {
+                    relative_path: "d".into()
+                },
+                SyncAction::Upload {
+                    relative_path: "d/t.txt".into(),
+                    parent_id: String::new()
+                },
+            ]
+        );
     }
 
     fn local_dir(path: &str) -> LocalEntry {

@@ -2931,6 +2931,27 @@ mod guard_tests {
     }
 
     #[tokio::test]
+    async fn changed_file_kept_in_folder_deleted_on_box_gets_a_new_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        let base = root.path();
+        let pool = tracked_folder(base, b"changed", Some(b"original")).await;
+        let engine = targeted_engine(base, tokens.path(), &["*"], &[], pool.clone());
+
+        engine.delete_local_dir(0, base, "d").await.unwrap();
+
+        // "fd" was deleted on Box. The parent must be created anew (which
+        // needs Box, so offline it fails), never resolved to "fd".
+        let parent = engine
+            .resolve_parent_id("d/t.txt", 0, &std::collections::HashMap::new())
+            .await;
+        assert!(
+            !matches!(parent.as_deref(), Ok("fd")),
+            "upload would target the deleted folder"
+        );
+    }
+
+    #[tokio::test]
     async fn local_folder_delete_removes_emptied_folder() {
         let root = tempfile::tempdir().unwrap();
         let tokens = tempfile::tempdir().unwrap();
