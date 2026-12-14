@@ -248,11 +248,17 @@ impl BoxClient {
             .await
             .with_context(|| format!("Failed to delete file {file_id}"))?;
 
-        if resp.status() == reqwest::StatusCode::PRECONDITION_FAILED {
-            anyhow::bail!("File {file_id} was modified remotely (etag mismatch)");
-        }
-
-        Ok(())
+        let status = resp.status();
+        let body = if status.is_success() {
+            String::new()
+        } else {
+            resp.text().await.unwrap_or_default()
+        };
+        super::client::delete_outcome(
+            status,
+            &body,
+            &format!("File {file_id} was modified remotely (etag mismatch)"),
+        )
     }
 
     // --- Chunked upload ---

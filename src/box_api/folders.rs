@@ -101,10 +101,16 @@ impl BoxClient {
             .await
             .with_context(|| format!("Failed to delete folder {folder_id}"))?;
 
-        if resp.status() == reqwest::StatusCode::PRECONDITION_FAILED {
-            anyhow::bail!("Folder {folder_id} was modified (etag mismatch)");
-        }
-
-        Ok(())
+        let status = resp.status();
+        let body = if status.is_success() {
+            String::new()
+        } else {
+            resp.text().await.unwrap_or_default()
+        };
+        super::client::delete_outcome(
+            status,
+            &body,
+            &format!("Folder {folder_id} was modified (etag mismatch)"),
+        )
     }
 }

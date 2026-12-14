@@ -2734,6 +2734,26 @@ mod guard_tests {
         );
     }
 
+    #[test]
+    fn delete_409_answers_are_classified() {
+        use crate::box_api::client::delete_outcome;
+        use reqwest::StatusCode;
+        let not_empty = delete_outcome(
+            StatusCode::CONFLICT,
+            r#"{"type":"error","status":409,"code":"folder_not_empty","message":"Folder not empty"}"#,
+            "x",
+        )
+        .unwrap_err();
+        assert_eq!(classify_delete_error(&not_empty), DeleteFailure::NotEmpty);
+        let blocked = delete_outcome(
+            StatusCode::CONFLICT,
+            r#"{"type":"error","status":409,"code":"operation_blocked_temporary","message":"busy"}"#,
+            "x",
+        )
+        .unwrap_err();
+        assert_eq!(classify_delete_error(&blocked), DeleteFailure::Other);
+    }
+
     fn folder_entry(path: &str) -> SyncEntry {
         SyncEntry {
             entry_type: "folder".into(),
