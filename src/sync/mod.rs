@@ -1237,12 +1237,68 @@ impl SyncEngine {
 
     // ── Targeted (per-file) sync ────────────────────────────────────
 
+    /// Tracked entries below `relative_path`, deepest first, when that path
+    /// is gone locally; empty while it exists.
+    async fn removed_folder_descendants(
+        &self,
+        root_index: i64,
+        relative_path: &str,
+    ) -> Result<Vec<String>> {
+        let base_path = &self.config.sync[root_index as usize].local_path;
+        let full = sync_path::local_path(base_path, relative_path, self.charset());
+        if tokio::fs::symlink_metadata(&full).await.is_ok() {
+            return Ok(Vec::new());
+        }
+        let entries = state::get_all_for_root(&self.pool, root_index).await?;
+        Ok(tracked_below(entries, relative_path)
+            .into_iter()
+            .map(|e| e.relative_path)
+            .collect())
+    }
+
     /// Sync a single locally-changed file without walking the tree.
     pub async fn sync_local_change(
         &self,
         root_index: i64,
         relative_path: &str,
     ) -> Result<SyncOutcome> {
+        // For "rm -r" the watcher reports only the folder. A tracked folder
+        // that syncs is deleted on Box child by child (delete_remote_dir);
+        // for any other folder the tracked entries below it go one by one.
+        let tracked = state::get_by_path(&self.pool, root_index, relative_path)
+            .await?
+            .is_some();
+        if !tracked
+            || !self
+                .targeted_path_allowed(root_index, Side::Local, relative_path)
+                .await?
+        {
+            let below = self
+                .removed_folder_descendants(root_index, relative_path)
+                .await?;
+            if !below.is_empty() {
+                tracing::info!(
+                    path = %relative_path,
+                    count = below.len(),
+                    "folder removed locally: syncing the tracked entries below it"
+                );
+                let mut outcome = SyncOutcome::default();
+                for rel in below {
+                    match self.sync_local_entry(root_index, &rel).await {
+                        Ok(o) => outcome.merge(o),
+                        Err(e) => {
+                            tracing::error!(path = %rel, error = format!("{e:#}"), "targeted local sync failed")
+                        }
+                    }
+                }
+                return Ok(outcome);
+            }
+        }
+        self.sync_local_entry(root_index, relative_path).await
+    }
+
+    /// Sync one local path without looking below it.
+    async fn sync_local_entry(&self, root_index: i64, relative_path: &str) -> Result<SyncOutcome> {
         let root = &self.config.sync[root_index as usize];
         let base_path = &root.local_path;
 
@@ -2885,6 +2941,41 @@ mod guard_tests {
             parent_id: Some("123".into()),
         };
         assert!(engine.sync_remote_change(0, &ev).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn removed_folder_lists_tracked_entries_below() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        let p = root.path();
+        let pool = mem_pool().await;
+        let engine = targeted_engine(p, tokens.path(), &["**/*.pdf"], &[], pool.clone());
+        for (path, kind) in [
+            ("a", "folder"),
+            ("a/x.pdf", "file"),
+            ("a/b", "folder"),
+            ("a/b/y.pdf", "file"),
+            ("ab.pdf", "file"),
+        ] {
+            let mut e = entry(path);
+            e.sync_root_index = 0;
+            e.entry_type = kind.into();
+            state::upsert(&pool, &e).await.unwrap();
+        }
+        // "rm -r a": the watcher reports only "a".
+        assert_eq!(
+            engine.removed_folder_descendants(0, "a").await.unwrap(),
+            ["a/b/y.pdf", "a/b", "a/x.pdf"]
+        );
+        // While the folder is there, nothing below it is touched.
+        tokio::fs::create_dir(p.join("a")).await.unwrap();
+        assert!(
+            engine
+                .removed_folder_descendants(0, "a")
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
