@@ -22,6 +22,7 @@ use crate::config::Config;
 use crate::util::{hash, path as sync_path};
 use filter::{PathFilter, Side, Verdict};
 
+pub use filter_flow::{FILTER_QUIET, FilterScheduler};
 use reconciler::{LocalEntry, RemoteEntry, SyncAction};
 pub use remote_watcher::RemoteEvent;
 use state::SyncEntry;

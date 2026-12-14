@@ -1,7 +1,9 @@
 //! Glue between a root's filter file and the engine: writes the template,
 //! builds the report and stores confirmed rules.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -20,6 +22,55 @@ pub struct FilterOutcome {
     pub activated: bool,
 }
 
+/// How long a filter file must stay unchanged before it is processed.
+pub const FILTER_QUIET: Duration = Duration::from_secs(10);
+
+/// Decides when the filter file of a root is processed: once it has been
+/// quiet for `FILTER_QUIET` since it was last marked, and never twice at
+/// the same time for one root.
+#[derive(Debug, Default)]
+pub struct FilterScheduler {
+    marked: HashMap<usize, Instant>,
+    running: HashSet<usize>,
+}
+
+impl FilterScheduler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Note that the filter file of `root` changed at `now`. A later mark
+    /// restarts the quiet time; an earlier one does not shorten it.
+    pub fn mark(&mut self, root: usize, now: Instant) {
+        let at = self.marked.entry(root).or_insert(now);
+        *at = (*at).max(now);
+    }
+
+    /// The roots that have been quiet long enough and are not running.
+    /// They count as running until `finished` is called for them.
+    pub fn due(&mut self, now: Instant) -> Vec<usize> {
+        let mut due: Vec<usize> = self
+            .marked
+            .iter()
+            .filter(|(root, at)| {
+                !self.running.contains(root) && now.saturating_duration_since(**at) >= FILTER_QUIET
+            })
+            .map(|(root, _)| *root)
+            .collect();
+        due.sort_unstable();
+        for root in &due {
+            self.marked.remove(root);
+            self.running.insert(*root);
+        }
+        due
+    }
+
+    /// Processing of `root` ended; a mark made meanwhile counts again.
+    pub fn finished(&mut self, root: usize) {
+        self.running.remove(&root);
+    }
+}
+
 impl SyncEngine {
     /// Bind the filter state of a root to its configured local path and
     /// filter file, in the same string forms `root_filter` compares.
@@ -36,8 +87,6 @@ impl SyncEngine {
 
     /// At start-up: drop the filter state of roots without a filter file,
     /// bind the others and write their filter file if it is missing.
-    // Called from the daemon start-up by Task 10.
-    #[allow(dead_code)]
     pub async fn prepare_filters(&self) -> Result<()> {
         for index in 0..self.config.sync.len() {
             let root_index = index as i64;
@@ -128,8 +177,6 @@ impl SyncEngine {
     /// Read a root's filter file, confirm its rules when the CNF line counts,
     /// and write the report next to it. Does nothing when the file is
     /// unchanged since the last report and that report still exists.
-    // Called from the daemon event loop by Task 10.
-    #[allow(dead_code)]
     pub async fn process_filter_file(&self, root_index: i64) -> Result<FilterOutcome> {
         let inactive = FilterOutcome { activated: false };
         let root = &self.config.sync[root_index as usize];
@@ -705,5 +752,35 @@ mod tests {
         println!("{report}");
         assert!(report.contains("  Projects/plan.pdf"), "{report}");
         assert!(!report.contains("notes.txt"), "{report}");
+    }
+
+    #[test]
+    fn scheduler_waits_for_quiet() {
+        let t = Instant::now();
+        let mut s = FilterScheduler::new();
+        s.mark(0, t);
+        assert!(s.due(t + Duration::from_secs(9)).is_empty());
+        assert_eq!(s.due(t + FILTER_QUIET), vec![0]);
+
+        // Every further mark restarts the quiet time.
+        s.finished(0);
+        s.mark(1, t);
+        s.mark(1, t + Duration::from_secs(5));
+        assert!(s.due(t + FILTER_QUIET).is_empty());
+        assert_eq!(s.due(t + Duration::from_secs(15)), vec![1]);
+    }
+
+    #[test]
+    fn scheduler_runs_one_at_a_time() {
+        let t = Instant::now();
+        let mut s = FilterScheduler::new();
+        s.mark(0, t);
+        assert_eq!(s.due(t + FILTER_QUIET), vec![0]);
+        s.mark(0, t + FILTER_QUIET);
+        let later = t + 3 * FILTER_QUIET;
+        assert!(s.due(later).is_empty());
+        s.finished(0);
+        assert_eq!(s.due(later), vec![0]);
+        assert!(s.due(later).is_empty());
     }
 }
