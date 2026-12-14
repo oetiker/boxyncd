@@ -177,6 +177,14 @@ mod tests {
     }
 
     #[test]
+    fn dotted_filter_file_is_still_a_control_file() {
+        let root = root_with(&["*"], &[], Some("./f.txt"));
+        let f = PathFilter::new(&root, Side::Local);
+        assert_eq!(f.verdict("f.txt", false), Verdict::Skip);
+        assert_eq!(f.verdict("f-report.txt", false), Verdict::Skip);
+    }
+
+    #[test]
     fn pass_through_folders_without_matches_are_pruned() {
         let f = PathFilter::new(&root_with(&["**/*.pdf"], &[], None), Side::Local);
         let mut l = vec![

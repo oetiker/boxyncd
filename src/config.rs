@@ -168,6 +168,7 @@ impl SyncRoot {
     pub fn filter_rel(&self) -> Option<String> {
         self.filter_file.as_ref().map(|f| {
             f.components()
+                .filter(|c| !matches!(c, std::path::Component::CurDir))
                 .map(|c| c.as_os_str().to_string_lossy())
                 .collect::<Vec<_>>()
                 .join("/")
@@ -187,6 +188,7 @@ impl SyncRoot {
         Some(
             dir.join(name)
                 .components()
+                .filter(|c| !matches!(c, std::path::Component::CurDir))
                 .map(|c| c.as_os_str().to_string_lossy())
                 .collect::<Vec<_>>()
                 .join("/"),
@@ -380,6 +382,17 @@ mod tests {
         assert_eq!(mk("filter").as_deref(), Some("filter-report"));
         assert_eq!(mk(".boxyncd").as_deref(), Some(".boxyncd-report"));
         assert_eq!(root("").report_rel(), None);
+    }
+
+    #[test]
+    fn leading_dot_is_normalised() {
+        let r = root("filter_file='./f.txt'");
+        assert!(r.validate().is_ok());
+        assert_eq!(r.filter_rel().as_deref(), Some("f.txt"));
+        assert_eq!(r.report_rel().as_deref(), Some("f-report.txt"));
+        let r = root("filter_file='./sub/./f.txt'");
+        assert_eq!(r.filter_rel().as_deref(), Some("sub/f.txt"));
+        assert_eq!(r.report_rel().as_deref(), Some("sub/f-report.txt"));
     }
 
     #[test]
