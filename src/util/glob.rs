@@ -65,8 +65,6 @@ impl Pattern {
 
     /// Leading wildcard-free segments minus the last one, joined with `/`;
     /// empty if fewer than two such segments exist.
-    // Used by a later task of the filter-file feature.
-    #[allow(dead_code)]
     pub fn probe_dir(&self) -> String {
         let literal: Vec<&str> = self
             .segs
@@ -145,8 +143,7 @@ impl PatternSet {
         }
     }
 
-    // Used by a later task of the filter-file feature.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.patterns.is_empty()
     }

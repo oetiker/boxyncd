@@ -132,7 +132,7 @@ CNF 7f3a9c21
 - `EXC <pattern>`: A path matching an `EXC` line does not sync.
 - `CNF <key>`: The key from the report. One line at most.
 
-A pattern follows the rules in [Patterns](configuration.md#patterns), and a pattern that matches a folder covers everything in it. Backslashes are read as `/`. Any other line is an error and is listed in the report with its line number. The file may use Windows line ends, a UTF-8 byte order mark, or Latin-1 text (read as `general.legacy_filename_charset`). UTF-16 is refused.
+A pattern follows the rules in [Patterns](configuration.md#patterns), including that it is case-sensitive, and a pattern that matches a folder covers everything in it. Backslashes are read as `/`. Any other line is an error and is listed in the report with its line number. The file may use Windows line ends, a UTF-8 byte order mark, or Latin-1 text (read as `general.legacy_filename_charset`). UTF-16 is refused.
 
 ### The report
 
@@ -153,7 +153,7 @@ If Box cannot be reached, the numbers cover the local side only and the report s
 2. Read the report. If the numbers are what you want, copy the line `CNF <key>` from its bottom into the filter file and save.
 3. The rules take effect and the root syncs at once.
 
-A key works only for the exact `INC` and `EXC` lines it was made for and for this `local_path`. It counts only if it comes from the latest report and the `CNF` line was added after that report was written. A key from a report older than 7 days is refused, and boxyncd writes a new report with a new key. While the file has errors or an unconfirmed change, boxyncd keeps working with the last confirmed rules.
+A key works only for the exact `INC` and `EXC` lines it was made for and for this `local_path`. It counts only if it comes from the latest report and the `CNF` line was added after that report was written. A key from a report older than 7 days is refused. The key stays the same for the same rules, so the report tells you to delete the `CNF` line, save, wait for the new report and add the line again. While the file has errors or an unconfirmed change, boxyncd keeps working with the last confirmed rules.
 
 ### What stops syncing
 

@@ -212,7 +212,8 @@ pub fn human_bytes(n: u64) -> String {
     for u in UNITS {
         value /= 1024.0;
         unit = u;
-        if value < 1024.0 {
+        // Compare the rounded value so 1048575 B renders as 1.0 MiB, not 1024.0 KiB.
+        if (value * 10.0).round() / 10.0 < 1024.0 {
             break;
         }
     }
@@ -733,5 +734,8 @@ mod tests {
         assert_eq!(human_bytes(1610612736), "1.5 GiB (1610612736 bytes)");
         assert_eq!(human_bytes(1024), "1.0 KiB (1024 bytes)");
         assert_eq!(human_bytes(0), "0 B (0 bytes)");
+        assert_eq!(human_bytes(1023), "1023 B (1023 bytes)");
+        assert_eq!(human_bytes(1048575), "1.0 MiB (1048575 bytes)");
+        assert_eq!(human_bytes(1048576), "1.0 MiB (1048576 bytes)");
     }
 }

@@ -257,7 +257,6 @@ pub async fn set_stream_position(pool: &SqlitePool, root_index: i64, position: &
 
 /// A suspended sync root (its local folder vanished).
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct SuspendedRoot {
     pub sync_root_index: i64,
     pub reason: Option<String>,
@@ -265,7 +264,6 @@ pub struct SuspendedRoot {
 }
 
 /// Whether a root is currently suspended.
-#[allow(dead_code)]
 pub async fn is_suspended(pool: &SqlitePool, root_index: i64) -> Result<bool> {
     let row: Option<(i64,)> =
         sqlx::query_as("SELECT suspended FROM sync_root_state WHERE sync_root_index = ?")
@@ -277,7 +275,6 @@ pub async fn is_suspended(pool: &SqlitePool, root_index: i64) -> Result<bool> {
 }
 
 /// Mark a root suspended with a human-readable reason.
-#[allow(dead_code)]
 pub async fn suspend(pool: &SqlitePool, root_index: i64, reason: &str) -> Result<()> {
     let now = chrono::Utc::now().to_rfc3339();
     sqlx::query(
@@ -298,7 +295,6 @@ pub async fn suspend(pool: &SqlitePool, root_index: i64, reason: &str) -> Result
 }
 
 /// Record that the alert breadcrumb files have been written for a root.
-#[allow(dead_code)]
 pub async fn mark_alert_written(pool: &SqlitePool, root_index: i64) -> Result<()> {
     sqlx::query("UPDATE sync_root_state SET alert_written = 1 WHERE sync_root_index = ?")
         .bind(root_index)
@@ -309,7 +305,6 @@ pub async fn mark_alert_written(pool: &SqlitePool, root_index: i64) -> Result<()
 }
 
 /// Whether the alert breadcrumb has already been written for a root.
-#[allow(dead_code)]
 pub async fn alert_written(pool: &SqlitePool, root_index: i64) -> Result<bool> {
     let row: Option<(i64,)> =
         sqlx::query_as("SELECT alert_written FROM sync_root_state WHERE sync_root_index = ?")
@@ -321,7 +316,6 @@ pub async fn alert_written(pool: &SqlitePool, root_index: i64) -> Result<bool> {
 }
 
 /// Clear a root's suspension state entirely.
-#[allow(dead_code)]
 pub async fn clear_suspension(pool: &SqlitePool, root_index: i64) -> Result<()> {
     sqlx::query("DELETE FROM sync_root_state WHERE sync_root_index = ?")
         .bind(root_index)
@@ -332,7 +326,6 @@ pub async fn clear_suspension(pool: &SqlitePool, root_index: i64) -> Result<()> 
 }
 
 /// List all currently-suspended roots.
-#[allow(dead_code)]
 pub async fn list_suspended(pool: &SqlitePool) -> Result<Vec<SuspendedRoot>> {
     let rows = sqlx::query(
         "SELECT sync_root_index, reason, suspended_at FROM sync_root_state WHERE suspended = 1",

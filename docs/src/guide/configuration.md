@@ -62,6 +62,7 @@ You can define multiple sync roots to sync different folder pairs.
 - `*` and `?` match within one path segment and never cross a `/`.
 - `**` as a whole segment matches zero or more segments.
 - A pattern that matches a folder excludes everything below it.
+- Patterns are case-sensitive: `*.TMP` does not match `a.tmp`.
 - An empty pattern matches nothing.
 
 Examples:

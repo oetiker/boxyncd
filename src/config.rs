@@ -146,16 +146,20 @@ fn default_include() -> Vec<String> {
 }
 
 impl SyncRoot {
-    /// Reject a `filter_file` that is empty, absolute or leaves the sync root.
+    /// Reject a `filter_file` that is empty, absolute, leaves the sync root or does not end in a file name.
     pub fn validate(&self) -> Result<()> {
         if let Some(f) = &self.filter_file {
             let bad = f.as_os_str().is_empty()
                 || f.is_absolute()
                 || f.components()
                     .any(|c| matches!(c, std::path::Component::ParentDir));
-            if bad {
+            let no_file_name = !matches!(
+                f.components().next_back(),
+                Some(std::path::Component::Normal(_))
+            ) || f.to_string_lossy().ends_with('/');
+            if bad || no_file_name {
                 anyhow::bail!(
-                    "filter_file '{}' of sync root {} must be a relative path inside the sync root",
+                    "filter_file '{}' of sync root {} must be a relative path to a file inside the sync root",
                     f.display(),
                     self.local_path.display()
                 );
@@ -363,7 +367,7 @@ mod tests {
 
     #[test]
     fn filter_file_must_stay_below_root() {
-        for bad in ["/etc/x", "../x", "a/../../x", ""] {
+        for bad in ["/etc/x", "../x", "a/../../x", "", ".", "./", "sub/"] {
             let r = root(&format!("filter_file='{bad}'"));
             assert!(r.validate().is_err(), "{bad}");
         }

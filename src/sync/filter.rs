@@ -175,7 +175,7 @@ const HEADER: &str = "\
 # How to activate your rules:
 #   1. Save this file. The file next to it with \"report\" in its name then
 #      lists what would be synced and how much that is.
-#   2. Check the report. If it looks right, copy the key from its top
+#   2. Check the report. If it looks right, copy the key from its bottom
 #      and add a line to this file:  CNF <key>
 #   3. Save again. From then on the rules are in effect. Any change to
 #      the INC or EXC lines needs a new key from a new report.
