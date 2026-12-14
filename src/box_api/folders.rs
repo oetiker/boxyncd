@@ -87,20 +87,11 @@ impl BoxClient {
             .with_context(|| format!("Failed to parse folder info for {folder_id}"))
     }
 
-    /// Delete a folder. Set `recursive` to true to delete non-empty folders.
-    pub async fn delete_folder(
-        &self,
-        folder_id: &str,
-        etag: Option<&str>,
-        recursive: bool,
-    ) -> Result<()> {
-        let path = if recursive {
-            format!("/folders/{folder_id}?recursive=true")
-        } else {
-            format!("/folders/{folder_id}")
-        };
-
-        let mut req = self.api_request(Method::DELETE, &path);
+    /// Delete an empty folder. Box refuses a folder that still holds items
+    /// (error code `folder_not_empty`); boxyncd never deletes a folder
+    /// together with its content.
+    pub async fn delete_folder(&self, folder_id: &str, etag: Option<&str>) -> Result<()> {
+        let mut req = self.api_request(Method::DELETE, &format!("/folders/{folder_id}"));
         if let Some(etag) = etag {
             req = req.header("if-match", etag);
         }

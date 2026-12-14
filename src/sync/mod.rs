@@ -670,7 +670,16 @@ impl SyncEngine {
                 let full_path = sync_path::local_path(base_path, relative_path, self.charset());
                 let root = &self.config.sync[root_index as usize];
 
-                if let Some(trash_base) = root.resolved_remote_trash_path() {
+                let on_disk_dir = tokio::fs::symlink_metadata(&full_path)
+                    .await
+                    .is_ok_and(|m| m.is_dir());
+                let tracked_dir = state::get_by_path(&self.pool, root_index, relative_path)
+                    .await?
+                    .is_some_and(|e| e.entry_type == "folder");
+                if on_disk_dir || tracked_dir {
+                    self.delete_local_dir(root_index, base_path, relative_path)
+                        .await?;
+                } else if let Some(trash_base) = root.resolved_remote_trash_path() {
                     // Move to trash instead of deleting
                     let meta = tokio::fs::metadata(&full_path).await;
                     match meta {
@@ -700,13 +709,6 @@ impl SyncEngine {
 
                     let meta = tokio::fs::metadata(&full_path).await;
                     match meta {
-                        Ok(m) if m.is_dir() => {
-                            tokio::fs::remove_dir_all(&full_path)
-                                .await
-                                .with_context(|| {
-                                    format!("Failed to remove dir: {}", full_path.display())
-                                })?;
-                        }
                         Ok(_) => {
                             tokio::fs::remove_file(&full_path).await.with_context(|| {
                                 format!("Failed to remove file: {}", full_path.display())
@@ -731,14 +733,13 @@ impl SyncEngine {
                 etag,
                 is_dir,
             } => {
-                tracing::info!(box_id = %box_id, "deleting on Box");
                 if *is_dir {
-                    self.client
-                        .delete_folder(box_id, etag.as_deref(), true)
-                        .await?;
-                } else {
-                    self.client.delete_file(box_id, etag.as_deref()).await?;
+                    return self
+                        .delete_remote_dir(root_index, box_id, etag.as_deref())
+                        .await;
                 }
+                tracing::info!(box_id = %box_id, "deleting on Box");
+                self.client.delete_file(box_id, etag.as_deref()).await?;
 
                 // Find and remove from DB by box_id
                 // We need to search by box_id; use a query
@@ -1521,6 +1522,217 @@ impl SyncEngine {
         None
     }
 
+    /// Delete a local folder that was deleted on Box, without ever deleting
+    /// anything boxyncd does not track.
+    ///
+    /// Walks the tracked entries below `rel`, deepest first: a file goes
+    /// (to the trash when `remote_trash_path` is set) only if its content
+    /// still equals the last synced state; a folder goes only if it is empty.
+    /// Last, `rel` itself is removed if it is empty. Whatever is kept keeps
+    /// its DB entry.
+    pub(crate) async fn delete_local_dir(
+        &self,
+        root_index: i64,
+        base_path: &Path,
+        rel: &str,
+    ) -> Result<()> {
+        let trash_base = self.config.sync[root_index as usize].resolved_remote_trash_path();
+        let entries = state::get_all_for_root(&self.pool, root_index).await?;
+        for entry in tracked_below(entries, rel) {
+            let result = if entry.entry_type == "folder" {
+                self.remove_local_folder(base_path, &entry.relative_path, Some(&entry))
+                    .await
+            } else {
+                self.remove_local_file(base_path, &entry, trash_base.as_deref())
+                    .await
+            };
+            if let Err(e) = result {
+                tracing::warn!(path = %entry.relative_path, error = format!("{e:#}"), "kept: could not delete locally");
+            }
+        }
+        let folder = state::get_by_path(&self.pool, root_index, rel).await?;
+        self.remove_local_folder(base_path, rel, folder.as_ref())
+            .await
+    }
+
+    /// Remove one local folder if it is empty; a missing folder only loses its
+    /// DB entry.
+    async fn remove_local_folder(
+        &self,
+        base_path: &Path,
+        rel: &str,
+        entry: Option<&SyncEntry>,
+    ) -> Result<()> {
+        let full_path = sync_path::local_path(base_path, rel, self.charset());
+        match tokio::fs::symlink_metadata(&full_path).await {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                tracing::debug!(path = %rel, "already gone locally");
+            }
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("Failed to stat dir: {}", full_path.display()));
+            }
+            Ok(m) if !m.is_dir() => {
+                tracing::info!(path = %rel, "folder kept: the path is no longer a folder");
+                return Ok(());
+            }
+            Ok(_) => match tokio::fs::remove_dir(&full_path).await {
+                Ok(()) => tracing::info!(path = %rel, "deleted local folder"),
+                Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+                    tracing::info!(path = %rel, "folder kept: it holds files boxyncd does not sync");
+                    return Ok(());
+                }
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("Failed to remove dir: {}", full_path.display()));
+                }
+            },
+        }
+        if let Some(entry) = entry {
+            state::delete_entry(&self.pool, entry.id).await?;
+        }
+        Ok(())
+    }
+
+    /// Delete (or move to the trash) one tracked local file, but only if its
+    /// content still equals the last synced state.
+    async fn remove_local_file(
+        &self,
+        base_path: &Path,
+        entry: &SyncEntry,
+        trash_base: Option<&Path>,
+    ) -> Result<()> {
+        let rel = &entry.relative_path;
+        let full_path = sync_path::local_path(base_path, rel, self.charset());
+        let meta = match tokio::fs::symlink_metadata(&full_path).await {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                tracing::debug!(path = %rel, "already gone locally");
+                return state::delete_entry(&self.pool, entry.id).await;
+            }
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("Failed to stat file: {}", full_path.display()));
+            }
+        };
+        if !meta.is_file() {
+            tracing::info!(path = %rel, "file kept: the path is no longer a regular file");
+            return Ok(());
+        }
+        let sha1 = hash::compute_sha1(&full_path).await?;
+        if entry.local_sha1.as_deref() != Some(sha1.as_str()) {
+            tracing::info!(path = %rel, "file kept: it changed since the last sync");
+            return Ok(());
+        }
+        match trash_base {
+            Some(trash_base) => {
+                let dest = trash::move_to_trash(trash_base, rel, &full_path).await?;
+                state::mark_trashed(&self.pool, entry.id, &dest.to_string_lossy()).await
+            }
+            None => {
+                tracing::info!(path = %rel, "deleting locally");
+                tokio::fs::remove_file(&full_path)
+                    .await
+                    .with_context(|| format!("Failed to remove file: {}", full_path.display()))?;
+                state::delete_entry(&self.pool, entry.id).await
+            }
+        }
+    }
+
+    /// Delete a Box folder that was deleted locally, without ever deleting
+    /// anything boxyncd does not track.
+    ///
+    /// Walks the tracked entries below the folder, deepest first, and deletes
+    /// each on its own: a file with its last synced etag, a folder only when
+    /// empty. Entries that are back on the local disk are left alone. Last,
+    /// the folder itself goes if it is empty. Whatever Box refuses to delete
+    /// keeps its DB entry; an item already gone on Box loses it.
+    pub(crate) async fn delete_remote_dir(
+        &self,
+        root_index: i64,
+        box_id: &str,
+        etag: Option<&str>,
+    ) -> Result<SyncOutcome> {
+        let mut outcome = SyncOutcome::default();
+        let folder = state::get_by_box_id(&self.pool, root_index, box_id).await?;
+        if let Some(folder) = &folder {
+            let base_path = &self.config.sync[root_index as usize].local_path;
+            let entries = state::get_all_for_root(&self.pool, root_index).await?;
+            for entry in tracked_below(entries, &folder.relative_path) {
+                match self.delete_remote_entry(base_path, &entry).await {
+                    Ok(deleted) => outcome.modified_remote |= deleted,
+                    Err(e) => {
+                        tracing::warn!(path = %entry.relative_path, error = format!("{e:#}"), "kept: could not delete on Box");
+                    }
+                }
+            }
+        }
+
+        let path = folder.as_ref().map_or(box_id, |f| f.relative_path.as_str());
+        tracing::info!(path = %path, box_id = %box_id, "deleting folder on Box");
+        match self.client.delete_folder(box_id, etag).await {
+            Ok(()) => outcome.modified_remote = true,
+            Err(e) => match classify_delete_error(&e) {
+                DeleteFailure::NotFound => tracing::debug!(path = %path, "already gone on Box"),
+                DeleteFailure::NotEmpty => {
+                    tracing::info!(path = %path, "folder kept on Box: it holds files boxyncd does not sync");
+                    return Ok(outcome);
+                }
+                DeleteFailure::Modified => {
+                    tracing::info!(path = %path, "folder kept on Box: it changed since the last sync");
+                    return Ok(outcome);
+                }
+                DeleteFailure::Other => return Err(e),
+            },
+        }
+        if let Some(folder) = &folder {
+            state::delete_entry(&self.pool, folder.id).await?;
+        }
+        Ok(outcome)
+    }
+
+    /// Delete one tracked item below a locally deleted folder on Box.
+    /// Returns whether Box was changed.
+    async fn delete_remote_entry(&self, base_path: &Path, entry: &SyncEntry) -> Result<bool> {
+        let rel = &entry.relative_path;
+        let full_path = sync_path::local_path(base_path, rel, self.charset());
+        if tokio::fs::symlink_metadata(&full_path).await.is_ok() {
+            tracing::info!(path = %rel, "kept on Box: it exists locally");
+            return Ok(false);
+        }
+        let Some(box_id) = entry.box_id.as_deref() else {
+            state::delete_entry(&self.pool, entry.id).await?;
+            return Ok(false);
+        };
+        let result = if entry.entry_type == "folder" {
+            // No etag: Box only ever deletes an empty folder here, and a
+            // folder's stored etag may be stale.
+            self.client.delete_folder(box_id, None).await
+        } else {
+            tracing::info!(path = %rel, "deleting on Box");
+            self.client
+                .delete_file(box_id, entry.remote_etag.as_deref())
+                .await
+        };
+        let deleted = match result {
+            Ok(()) => true,
+            Err(e) => match classify_delete_error(&e) {
+                DeleteFailure::NotFound => false,
+                DeleteFailure::NotEmpty => {
+                    tracing::info!(path = %rel, "folder kept on Box: it holds files boxyncd does not sync");
+                    return Ok(false);
+                }
+                DeleteFailure::Modified => {
+                    tracing::info!(path = %rel, "kept on Box: it changed since the last sync");
+                    return Ok(false);
+                }
+                DeleteFailure::Other => return Err(e),
+            },
+        };
+        state::delete_entry(&self.pool, entry.id).await?;
+        Ok(deleted)
+    }
+
     /// Execute a single action for targeted sync (no full remote/local trees).
     async fn execute_single_action(
         &self,
@@ -1745,6 +1957,49 @@ fn cached_sha1(
     } else {
         None
     }
+}
+
+/// Why Box refused a delete, read from the error text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeleteFailure {
+    /// The folder still holds items (`folder_not_empty`).
+    NotEmpty,
+    /// The item is already gone on Box.
+    NotFound,
+    /// The item changed on Box since the last sync (etag mismatch).
+    Modified,
+    Other,
+}
+
+pub(crate) fn classify_delete_error(e: &anyhow::Error) -> DeleteFailure {
+    let msg = format!("{e:#}");
+    if msg.contains("folder_not_empty") {
+        DeleteFailure::NotEmpty
+    } else if msg.contains("error 404") || msg.contains("error (404") || msg.contains("not_found") {
+        // Match the status in Box's error text, not any "404" (an item ID in
+        // the context message may contain those digits).
+        DeleteFailure::NotFound
+    } else if msg.contains("etag mismatch") {
+        DeleteFailure::Modified
+    } else {
+        DeleteFailure::Other
+    }
+}
+
+/// The entries strictly below folder `rel`, deepest first.
+fn tracked_below(entries: Vec<SyncEntry>, rel: &str) -> Vec<SyncEntry> {
+    let prefix = format!("{rel}/");
+    let mut below: Vec<SyncEntry> = entries
+        .into_iter()
+        .filter(|e| e.relative_path.starts_with(&prefix))
+        .collect();
+    let depth = |e: &SyncEntry| e.relative_path.matches('/').count();
+    below.sort_by(|a, b| {
+        depth(b)
+            .cmp(&depth(a))
+            .then_with(|| a.relative_path.cmp(&b.relative_path))
+    });
+    below
 }
 
 /// Extract the relative path from a SyncAction, if applicable.
@@ -2360,6 +2615,184 @@ mod guard_tests {
             .await
             .unwrap();
         assert_eq!(got, "123");
+    }
+
+    use super::{DeleteFailure, classify_delete_error};
+
+    #[test]
+    fn delete_errors_are_classified() {
+        assert_eq!(
+            classify_delete_error(&anyhow::anyhow!(
+                "Box API error (400 Bad Request): {{\"code\":\"folder_not_empty\"}}"
+            )),
+            DeleteFailure::NotEmpty
+        );
+        assert_eq!(
+            classify_delete_error(&anyhow::anyhow!(
+                "Box API error 400: Folder is not empty (code: folder_not_empty)"
+            )),
+            DeleteFailure::NotEmpty
+        );
+        assert_eq!(
+            classify_delete_error(&anyhow::anyhow!("Box API error (404 Not Found): x")),
+            DeleteFailure::NotFound
+        );
+        assert_eq!(
+            classify_delete_error(&anyhow::anyhow!(
+                "Box API error 404: Not Found (code: not_found)"
+            )),
+            DeleteFailure::NotFound
+        );
+        assert_eq!(
+            classify_delete_error(&anyhow::anyhow!("Folder 1 was modified (etag mismatch)")),
+            DeleteFailure::Modified
+        );
+        // A Box ID that happens to contain 404 is not a "not found".
+        assert_eq!(
+            classify_delete_error(
+                &anyhow::anyhow!("Box API error 500: boom (code: none)")
+                    .context("Failed to delete folder 140412")
+            ),
+            DeleteFailure::Other
+        );
+    }
+
+    fn folder_entry(path: &str) -> SyncEntry {
+        SyncEntry {
+            entry_type: "folder".into(),
+            local_sha1: None,
+            remote_sha1: None,
+            local_size: None,
+            ..entry(path)
+        }
+    }
+
+    /// Root with tracked folder "d" holding tracked "d/t.txt"; the DB
+    /// baseline of t.txt is `baseline`, the file on disk holds `content`.
+    async fn tracked_folder(
+        root: &Path,
+        content: &[u8],
+        baseline: Option<&[u8]>,
+    ) -> sqlx::SqlitePool {
+        let pool = mem_pool().await;
+        tokio::fs::create_dir(root.join("d")).await.unwrap();
+        tokio::fs::write(root.join("d/t.txt"), content)
+            .await
+            .unwrap();
+        let sha = match baseline {
+            Some(b) => {
+                let p = root.join("baseline.tmp");
+                tokio::fs::write(&p, b).await.unwrap();
+                let s = crate::util::hash::compute_sha1(&p).await.unwrap();
+                tokio::fs::remove_file(&p).await.unwrap();
+                s
+            }
+            None => crate::util::hash::compute_sha1(&root.join("d/t.txt"))
+                .await
+                .unwrap(),
+        };
+        let mut d = folder_entry("d");
+        d.box_id = Some("fd".into());
+        state::upsert(&pool, &d).await.unwrap();
+        let mut t = entry("d/t.txt");
+        t.box_id = Some("ft".into());
+        t.local_sha1 = Some(sha);
+        state::upsert(&pool, &t).await.unwrap();
+        pool
+    }
+
+    #[tokio::test]
+    async fn local_folder_delete_keeps_untracked_content() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        let base = root.path();
+        let pool = tracked_folder(base, b"t", None).await;
+        tokio::fs::write(base.join("d/x.tmp"), b"x").await.unwrap();
+        let engine = targeted_engine(base, tokens.path(), &["*"], &[], pool.clone());
+
+        engine.delete_local_dir(0, base, "d").await.unwrap();
+
+        assert!(!base.join("d/t.txt").exists());
+        assert!(base.join("d/x.tmp").exists());
+        assert!(state::get_by_path(&pool, 0, "d").await.unwrap().is_some());
+        assert!(
+            state::get_by_path(&pool, 0, "d/t.txt")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn local_folder_delete_keeps_changed_file() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        let base = root.path();
+        let pool = tracked_folder(base, b"changed", Some(b"original")).await;
+        let engine = targeted_engine(base, tokens.path(), &["*"], &[], pool.clone());
+
+        engine.delete_local_dir(0, base, "d").await.unwrap();
+
+        assert!(base.join("d/t.txt").exists());
+        assert!(
+            state::get_by_path(&pool, 0, "d/t.txt")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(state::get_by_path(&pool, 0, "d").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn local_folder_delete_removes_emptied_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        let base = root.path();
+        let pool = tracked_folder(base, b"t", None).await;
+        let engine = targeted_engine(base, tokens.path(), &["*"], &[], pool.clone());
+
+        engine.delete_local_dir(0, base, "d").await.unwrap();
+
+        assert!(!base.join("d").exists());
+        assert!(state::get_by_path(&pool, 0, "d").await.unwrap().is_none());
+        assert!(
+            state::get_by_path(&pool, 0, "d/t.txt")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn local_folder_delete_with_trash_moves_tracked_files_only() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        let base = root.path();
+        let pool = tracked_folder(base, b"t", None).await;
+        tokio::fs::write(base.join("d/x.tmp"), b"x").await.unwrap();
+        let mut cfg = crate::config::auth_only_config();
+        cfg.sync.push(crate::config::SyncRoot {
+            local_path: base.to_path_buf(),
+            box_folder_id: "123".into(),
+            exclude: Vec::new(),
+            remote_trash_path: Some(".trash".into()),
+            remote_trash_days: None,
+            include: vec!["*".into()],
+            filter_file: None,
+        });
+        let engine = offline_engine_with(pool.clone(), tokens.path(), cfg);
+
+        engine.delete_local_dir(0, base, "d").await.unwrap();
+
+        assert!(!base.join("d/t.txt").exists());
+        assert!(base.join("d/x.tmp").exists(), "untracked file must stay");
+        let t = state::get_by_path(&pool, 0, "d/t.txt")
+            .await
+            .unwrap()
+            .unwrap();
+        let moved = t.trash_path.expect("t.txt is marked trashed");
+        assert!(Path::new(&moved).exists());
+        assert!(!Path::new(&moved).parent().unwrap().join("x.tmp").exists());
     }
 
     #[tokio::test]

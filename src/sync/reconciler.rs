@@ -151,6 +151,9 @@ pub fn reconcile(
     });
 
     let mut actions = Vec::new();
+    // Deletes run after everything else and deepest first, so a folder is
+    // only removed after the entries inside it.
+    let mut deletes: Vec<(&str, SyncAction)> = Vec::new();
 
     for path in sorted_paths {
         if is_alert_path(path) {
@@ -160,12 +163,18 @@ pub fn reconcile(
         let remote = remote_map.get(path).copied();
         let db = db_map.get(path).copied();
 
-        let action = reconcile_entry(path, local, remote, db);
-        if let Some(a) = action {
-            actions.push(a);
+        match reconcile_entry(path, local, remote, db) {
+            Some(a @ (SyncAction::DeleteLocal { .. } | SyncAction::DeleteRemote { .. })) => {
+                deletes.push((path, a));
+            }
+            Some(a) => actions.push(a),
+            None => {}
         }
     }
 
+    // Stable sort: equal depths keep their path order.
+    deletes.sort_by_key(|(path, _)| std::cmp::Reverse(path.matches('/').count()));
+    actions.extend(deletes.into_iter().map(|(_, a)| a));
     actions
 }
 
@@ -559,6 +568,51 @@ mod tests {
             evaluate_root_guard(10, true, true),
             RootGuard::Suspend(_)
         ));
+    }
+
+    #[test]
+    fn deletes_come_after_other_actions_and_deepest_first() {
+        fn remote_dir(path: &str, box_id: &str) -> RemoteEntry {
+            RemoteEntry {
+                is_dir: true,
+                sha1: None,
+                ..remote_file(path, "", box_id)
+            }
+        }
+        fn db_dir(path: &str, box_id: &str) -> SyncEntry {
+            SyncEntry {
+                entry_type: "folder".to_string(),
+                local_sha1: None,
+                remote_sha1: None,
+                ..db_entry(path, "", "", box_id)
+            }
+        }
+        // DB tracks d, d/e, d/e/b.txt, d/a.txt, all on Box; local has none
+        // of them; plus a new local file n.txt.
+        let remote = vec![
+            remote_dir("d", "d"),
+            remote_dir("d/e", "e"),
+            remote_file("d/e/b.txt", "bbb", "b"),
+            remote_file("d/a.txt", "aaa", "a"),
+        ];
+        let db = vec![
+            db_dir("d", "d"),
+            db_dir("d/e", "e"),
+            db_entry("d/e/b.txt", "bbb", "bbb", "b"),
+            db_entry("d/a.txt", "aaa", "aaa", "a"),
+        ];
+        let actions = reconcile(&[local_file("n.txt", "1")], &remote, &db);
+        let pos = |id: &str| {
+            actions
+                .iter()
+                .position(|a| matches!(a, SyncAction::DeleteRemote { box_id, .. } if box_id == id))
+                .unwrap()
+        };
+        assert!(
+            matches!(actions[0], SyncAction::Upload { .. }),
+            "{actions:?}"
+        );
+        assert!(pos("b") < pos("e") && pos("e") < pos("d") && pos("a") < pos("d"));
     }
 
     #[test]
