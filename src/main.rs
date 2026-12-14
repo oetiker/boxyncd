@@ -226,18 +226,23 @@ fn filter_roots(cfg: &config::Config) -> Vec<usize> {
         .collect()
 }
 
-/// Mark every filter root as due now, so its filter file is looked at.
-fn mark_filter_roots(sched: &mut sync::FilterScheduler, cfg: &config::Config) {
+/// Mark the filter roots among `roots` as due now, so their filter file is looked at.
+fn mark_filter_roots(sched: &mut sync::FilterScheduler, cfg: &config::Config, roots: &[usize]) {
     let now = std::time::Instant::now();
     let at = now.checked_sub(sync::FILTER_QUIET).unwrap_or(now);
     for root in filter_roots(cfg) {
-        sched.mark(root, at);
+        if roots.contains(&root) {
+            sched.mark(root, at);
+        }
     }
 }
 
-/// Run trash cleanup for all sync roots that have a local trash bin configured.
-async fn trash_cleanup(pool: &sqlx::SqlitePool, cfg: &config::Config) {
+/// Run trash cleanup for the roots among `roots` that have a local trash bin configured.
+async fn trash_cleanup(pool: &sqlx::SqlitePool, cfg: &config::Config, roots: &[usize]) {
     for (index, root) in cfg.sync.iter().enumerate() {
+        if !roots.contains(&index) {
+            continue;
+        }
         if let Some(resolved) = root.resolved_remote_trash_path() {
             let days = root.remote_trash_retention_days();
             if let Err(e) = sync::trash::cleanup_trash(pool, index as i64, &resolved, days).await {
@@ -249,6 +254,61 @@ async fn trash_cleanup(pool: &sqlx::SqlitePool, cfg: &config::Config) {
             }
         }
     }
+}
+
+/// Targeted work waiting in the event loop.
+#[derive(Default)]
+struct Pending {
+    /// Per-file local changes, as (root, relative path).
+    local: std::collections::HashSet<(usize, String)>,
+    /// Keyed by (root_index, box_id) to deduplicate: Box fires many events
+    /// per action (thumbnail generation, indexing, etc.).
+    remote: std::collections::HashMap<(usize, String), sync::RemoteEvent>,
+    /// Roots whose watcher lost events; they get a full sync.
+    rescan: std::collections::BTreeSet<usize>,
+}
+
+impl Pending {
+    fn is_empty(&self) -> bool {
+        self.local.is_empty() && self.remote.is_empty() && self.rescan.is_empty()
+    }
+
+    /// A full sync of `roots` covers their pending targeted changes.
+    fn covered_by_full_sync(&mut self, roots: &[usize]) {
+        self.local.retain(|(r, _)| !roots.contains(r));
+        self.remote.retain(|(r, _), _| !roots.contains(r));
+        self.rescan.retain(|r| !roots.contains(r));
+    }
+}
+
+/// A full sync of `roots` with the work that goes with it: trash cleanup,
+/// a look at their filter files, and dropping the targeted work it covers.
+/// The periodic sync and the sync after lost watcher events both use it.
+async fn full_sync(
+    engine: &sync::SyncEngine,
+    pool: &sqlx::SqlitePool,
+    cfg: &config::Config,
+    roots: &[usize],
+    filter_sched: &mut sync::FilterScheduler,
+    suppressed_remote: &mut std::collections::HashSet<usize>,
+    pending: &mut Pending,
+) {
+    for root in roots {
+        suppressed_remote.remove(root);
+    }
+    match engine.run_full_sync_of(roots).await {
+        Ok(outcome) => {
+            if outcome.modified_remote {
+                suppressed_remote.extend(roots.iter().copied());
+            }
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "full sync failed");
+        }
+    }
+    trash_cleanup(pool, cfg, roots).await;
+    pending.covered_by_full_sync(roots);
+    mark_filter_roots(filter_sched, cfg, roots);
 }
 
 #[tokio::main]
@@ -308,15 +368,16 @@ async fn main() -> Result<()> {
                 tracing::error!(error = %e, "cannot prepare the filter files");
             }
             tracing::info!("boxyncd daemon ready — running initial sync");
+            let all_roots: Vec<usize> = (0..cfg.sync.len()).collect();
             if let Err(e) = engine.run_full_sync().await {
                 tracing::error!(error = %e, "initial sync failed");
             }
-            trash_cleanup(&pool, &cfg).await;
+            trash_cleanup(&pool, &cfg, &all_roots).await;
 
             // Filter files are processed in the background, one at a time
             // per root, once they have been quiet for a while.
             let mut filter_sched = sync::FilterScheduler::new();
-            mark_filter_roots(&mut filter_sched, &cfg);
+            mark_filter_roots(&mut filter_sched, &cfg, &all_roots);
             let (filter_tx, mut filter_rx) = tokio::sync::mpsc::unbounded_channel();
             let mut filter_timer = tokio::time::interval(std::time::Duration::from_secs(1));
             filter_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -351,15 +412,7 @@ async fn main() -> Result<()> {
             tracing::info!(interval_secs = interval, "entering sync loop");
 
             // Per-file pending sets for targeted incremental sync
-            let mut pending_local: std::collections::HashSet<(usize, String)> =
-                std::collections::HashSet::new();
-            // Keyed by (root_index, box_id) to deduplicate — Box fires many
-            // events per action (thumbnail generation, indexing, etc.).
-            let mut pending_remote: std::collections::HashMap<(usize, String), sync::RemoteEvent> =
-                std::collections::HashMap::new();
-            // Roots whose watcher lost events; they get a full sync.
-            let mut pending_rescan: std::collections::BTreeSet<usize> =
-                std::collections::BTreeSet::new();
+            let mut pending = Pending::default();
 
             let mut sync_timer = tokio::time::interval(std::time::Duration::from_secs(interval));
             sync_timer.tick().await; // consume the initial instant tick
@@ -370,9 +423,7 @@ async fn main() -> Result<()> {
                 std::collections::HashSet::new();
 
             loop {
-                let has_pending = !pending_local.is_empty()
-                    || !pending_remote.is_empty()
-                    || !pending_rescan.is_empty();
+                let has_pending = !pending.is_empty();
                 tokio::select! {
                     _ = tokio::signal::ctrl_c() => {
                         tracing::info!("received SIGINT, shutting down");
@@ -389,7 +440,7 @@ async fn main() -> Result<()> {
                     // Local change detected — check if the file actually changed
                     Some(change) = local_rx.recv() => {
                         if change.rescan {
-                            pending_rescan.insert(change.root_index);
+                            pending.rescan.insert(change.root_index);
                             continue;
                         }
                         match check_local_change(&pool, &cfg, &change).await {
@@ -399,7 +450,7 @@ async fn main() -> Result<()> {
                                     path = %relative_path,
                                     "local change detected"
                                 );
-                                pending_local.insert((change.root_index, relative_path));
+                                pending.local.insert((change.root_index, relative_path));
                             }
                             LocalChangeKind::FilterFile => {
                                 tracing::debug!(
@@ -439,7 +490,9 @@ async fn main() -> Result<()> {
                         match result {
                             Ok(outcome) if outcome.activated => {
                                 tracing::info!(root_index = root, "filter confirmed, syncing root");
-                                match engine.sync_one_root(root as i64).await {
+                                let result = engine.sync_one_root(root as i64).await;
+                                pending.covered_by_full_sync(&[root]);
+                                match result {
                                     Ok(outcome) => {
                                         if outcome.modified_remote {
                                             suppressed_remote.insert(root);
@@ -481,7 +534,7 @@ async fn main() -> Result<()> {
                             for event in change.events {
                                 if let Some(ref box_id) = event.box_id {
                                     // Dedup: keep latest event per (root, box_id)
-                                    pending_remote.insert(
+                                    pending.remote.insert(
                                         (change.root_index, box_id.clone()),
                                         event,
                                     );
@@ -493,48 +546,36 @@ async fn main() -> Result<()> {
                     // Periodic full sync timer
                     _ = sync_timer.tick() => {
                         tracing::debug!("periodic full sync");
-                        suppressed_remote.clear();
-                        match engine.run_full_sync().await {
-                            Ok(outcome) => {
-                                if outcome.modified_remote {
-                                    for i in 0..cfg.sync.len() {
-                                        suppressed_remote.insert(i);
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                tracing::error!(error = %e, "periodic sync failed");
-                            }
-                        }
-                        trash_cleanup(&pool, &cfg).await;
-                        pending_local.clear();
-                        pending_remote.clear();
-                        mark_filter_roots(&mut filter_sched, &cfg);
+                        full_sync(
+                            &engine,
+                            &pool,
+                            &cfg,
+                            &all_roots,
+                            &mut filter_sched,
+                            &mut suppressed_remote,
+                            &mut pending,
+                        )
+                        .await;
                     }
 
                     // Short delay to batch incremental changes, then process per-file
                     _ = tokio::time::sleep(std::time::Duration::from_millis(500)),
                         if has_pending => {
-                        // A full sync of a root covers its pending local changes.
-                        for root_index in std::mem::take(&mut pending_rescan) {
-                            pending_local.retain(|(r, _)| *r != root_index);
-                            tracing::info!(root_index, "full sync after lost watcher events");
-                            match engine.sync_one_root(root_index as i64).await {
-                                Ok(outcome) => {
-                                    if outcome.modified_remote {
-                                        suppressed_remote.insert(root_index);
-                                    }
-                                }
-                                Err(e) => {
-                                    tracing::error!(
-                                        root_index,
-                                        error = %e,
-                                        "full sync after lost watcher events failed"
-                                    );
-                                }
-                            }
+                        let rescan: Vec<usize> = pending.rescan.iter().copied().collect();
+                        if !rescan.is_empty() {
+                            tracing::info!(roots = ?rescan, "full sync after lost watcher events");
+                            full_sync(
+                                &engine,
+                                &pool,
+                                &cfg,
+                                &rescan,
+                                &mut filter_sched,
+                                &mut suppressed_remote,
+                                &mut pending,
+                            )
+                            .await;
                         }
-                        let mut local_items: Vec<(usize, String)> = pending_local.drain().collect();
+                        let mut local_items: Vec<(usize, String)> = pending.local.drain().collect();
                         // Sort by path depth so parent directories are processed
                         // before their children (avoids "parent not found" errors).
                         local_items.sort_by(|a, b| {
@@ -542,7 +583,7 @@ async fn main() -> Result<()> {
                             let b_depth = b.1.matches('/').count();
                             a_depth.cmp(&b_depth).then(a.1.cmp(&b.1))
                         });
-                        let remote_map = std::mem::take(&mut pending_remote);
+                        let remote_map = std::mem::take(&mut pending.remote);
 
                         for (root_index, relative_path) in local_items {
                             tracing::info!(
@@ -1147,5 +1188,22 @@ mod tests {
             kind("boxyncd-filter.txt").await,
             LocalChangeKind::Path("boxyncd-filter.txt".into())
         );
+    }
+
+    #[test]
+    fn full_sync_covers_pending_work_of_its_roots() {
+        let mut p = super::Pending::default();
+        p.local.insert((0, "a.txt".into()));
+        p.local.insert((1, "b.txt".into()));
+        p.rescan.insert(0);
+        p.rescan.insert(1);
+        p.covered_by_full_sync(&[0]);
+        assert_eq!(
+            p.local.iter().cloned().collect::<Vec<_>>(),
+            [(1, "b.txt".to_string())]
+        );
+        assert_eq!(p.rescan.iter().copied().collect::<Vec<_>>(), [1]);
+        p.covered_by_full_sync(&[1]);
+        assert!(p.is_empty());
     }
 }

@@ -64,6 +64,40 @@ pub async fn get_all_for_root(pool: &SqlitePool, root_index: i64) -> Result<Vec<
     Ok(rows.iter().map(SyncEntry::from_row).collect())
 }
 
+/// The sync entries strictly below folder `relative_path`. A range on the
+/// path ('/' + 1 is '0') uses the (root, path) index and matches neither the
+/// folder itself nor siblings such as `x-other` or `xy`.
+pub async fn get_below(
+    pool: &SqlitePool,
+    root_index: i64,
+    relative_path: &str,
+) -> Result<Vec<SyncEntry>> {
+    let rows = sqlx::query(
+        "SELECT * FROM sync_entries WHERE sync_root_index = ? AND trashed_at IS NULL
+         AND relative_path >= ? AND relative_path < ?",
+    )
+    .bind(root_index)
+    .bind(format!("{relative_path}/"))
+    .bind(format!("{relative_path}0"))
+    .fetch_all(pool)
+    .await
+    .context("Failed to fetch sync entries below a folder")?;
+
+    Ok(rows.iter().map(SyncEntry::from_row).collect())
+}
+
+/// How many sync entries a root has (what `get_all_for_root` would return).
+pub async fn count_for_root(pool: &SqlitePool, root_index: i64) -> Result<u64> {
+    let n: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sync_entries WHERE sync_root_index = ? AND trashed_at IS NULL",
+    )
+    .bind(root_index)
+    .fetch_one(pool)
+    .await
+    .context("Failed to count sync entries")?;
+    Ok(n as u64)
+}
+
 /// Look up a sync entry by (root_index, relative_path).
 pub async fn get_by_path(
     pool: &SqlitePool,

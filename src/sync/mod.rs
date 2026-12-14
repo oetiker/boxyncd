@@ -182,8 +182,17 @@ impl SyncEngine {
 
     /// Run a full sync cycle across all configured sync roots.
     pub async fn run_full_sync(&self) -> Result<SyncOutcome> {
+        let all: Vec<usize> = (0..self.config.sync.len()).collect();
+        self.run_full_sync_of(&all).await
+    }
+
+    /// Run a full sync cycle of the given sync roots.
+    pub async fn run_full_sync_of(&self, roots: &[usize]) -> Result<SyncOutcome> {
         let mut outcome = SyncOutcome::default();
         for (index, root) in self.config.sync.iter().enumerate() {
+            if !roots.contains(&index) {
+                continue;
+            }
             let root_index = index as i64;
             tracing::info!(
                 root = %root.local_path.display(),
@@ -1251,7 +1260,7 @@ impl SyncEngine {
         if tokio::fs::symlink_metadata(&full).await.is_ok() {
             return Ok(Vec::new());
         }
-        let entries = state::get_all_for_root(&self.pool, root_index).await?;
+        let entries = state::get_below(&self.pool, root_index, relative_path).await?;
         Ok(tracked_below(entries, relative_path)
             .into_iter()
             .map(|e| e.relative_path)
@@ -1284,9 +1293,19 @@ impl SyncEngine {
                     count = below.len(),
                     "folder removed locally: syncing the tracked entries below it"
                 );
+                // One vanished-root check for the whole folder.
                 let mut outcome = SyncOutcome::default();
+                if !self.targeted_guard(root_index).await? {
+                    return Ok(outcome);
+                }
                 for rel in below {
-                    match self.sync_local_entry(root_index, &rel).await {
+                    if !self
+                        .targeted_path_allowed(root_index, Side::Local, &rel)
+                        .await?
+                    {
+                        continue;
+                    }
+                    match self.sync_local_entry_guarded(root_index, &rel).await {
                         Ok(o) => outcome.merge(o),
                         Err(e) => {
                             tracing::error!(path = %rel, error = format!("{e:#}"), "targeted local sync failed")
@@ -1301,28 +1320,33 @@ impl SyncEngine {
 
     /// Sync one local path without looking below it.
     async fn sync_local_entry(&self, root_index: i64, relative_path: &str) -> Result<SyncOutcome> {
-        let root = &self.config.sync[root_index as usize];
-        let base_path = &root.local_path;
-
         if !self
             .targeted_path_allowed(root_index, Side::Local, relative_path)
             .await?
+            || !self.targeted_guard(root_index).await?
         {
             return Ok(SyncOutcome::default());
         }
+        self.sync_local_entry_guarded(root_index, relative_path)
+            .await
+    }
 
+    /// The vanished-root gate of a targeted local change: false when the
+    /// root is suspended or gets suspended now.
+    async fn targeted_guard(&self, root_index: i64) -> Result<bool> {
+        let base_path = &self.config.sync[root_index as usize].local_path;
         // --- Vanished-root safety gate: never propagate a targeted deletion
         // when the whole root has vanished. First rm -rf event trips + suspends;
         // subsequent events see the suspended flag and skip cheaply. ---
         let already_suspended = state::is_suspended(&self.pool, root_index).await?;
         if already_suspended {
             tracing::debug!(root_index, "root suspended — skipping targeted change");
-            return Ok(SyncOutcome::default());
+            return Ok(false);
         }
-        let db_count = state::get_all_for_root(&self.pool, root_index).await?.len() as u64;
+        let db_count = state::count_for_root(&self.pool, root_index).await?;
         let RootFilter::Ready(local_filter) = self.root_filter(root_index, Side::Local).await?
         else {
-            return Ok(SyncOutcome::default());
+            return Ok(false);
         };
         let has_content = root_has_content_at(base_path, &local_filter, self.charset()).await;
         if let reconciler::RootGuard::Suspend(reason) =
@@ -1344,9 +1368,18 @@ impl SyncEngine {
             {
                 state::mark_alert_written(&self.pool, root_index).await?;
             }
-            return Ok(SyncOutcome::default());
+            return Ok(false);
         }
+        Ok(true)
+    }
 
+    /// Sync one local path that passed the filter and the vanished-root gate.
+    async fn sync_local_entry_guarded(
+        &self,
+        root_index: i64,
+        relative_path: &str,
+    ) -> Result<SyncOutcome> {
+        let base_path = &self.config.sync[root_index as usize].local_path;
         tracing::info!(path = %relative_path, "targeted local sync");
 
         // 1. DB baseline
@@ -3009,6 +3042,41 @@ mod guard_tests {
             parent_id: Some("123".into()),
         };
         assert!(engine.sync_remote_change(0, &ev).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn entries_below_a_folder_leave_out_siblings() {
+        let pool = mem_pool().await;
+        for path in [
+            "x",
+            "x/a",
+            "x/b",
+            "x/b/c",
+            "x-other",
+            "x-other/z",
+            "xy",
+            "x0",
+            "x.txt",
+            "w/x/a",
+        ] {
+            let mut e = entry(path);
+            e.sync_root_index = 0;
+            state::upsert(&pool, &e).await.unwrap();
+        }
+        let mut other_root = entry("x/q");
+        other_root.sync_root_index = 1;
+        state::upsert(&pool, &other_root).await.unwrap();
+
+        let mut got: Vec<String> = state::get_below(&pool, 0, "x")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.relative_path)
+            .collect();
+        got.sort();
+        assert_eq!(got, ["x/a", "x/b", "x/b/c"]);
+        assert_eq!(state::count_for_root(&pool, 0).await.unwrap(), 10);
+        assert_eq!(state::count_for_root(&pool, 1).await.unwrap(), 1);
     }
 
     #[tokio::test]
