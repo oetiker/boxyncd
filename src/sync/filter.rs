@@ -362,8 +362,6 @@ impl PathFilter {
 
     /// Folders worth probing remotely to find out whether an include
     /// pattern can match anything; deduplicated and sorted.
-    // Used by a later task of the filter-file feature.
-    #[allow(dead_code)]
     pub fn probe_dirs(&self) -> Vec<String> {
         let mut dirs: Vec<String> = self
             .include_layers

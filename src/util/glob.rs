@@ -159,8 +159,6 @@ impl PatternSet {
         self.patterns.iter().any(|p| p.could_match_below(dir))
     }
 
-    // Used by a later task of the filter-file feature.
-    #[allow(dead_code)]
     pub fn probe_dirs(&self) -> Vec<String> {
         self.patterns.iter().map(|p| p.probe_dir()).collect()
     }

@@ -24,6 +24,13 @@ use reconciler::{LocalEntry, RemoteEntry, SyncAction};
 pub use remote_watcher::RemoteEvent;
 use state::SyncEntry;
 
+/// The filter a root syncs with, or the reason it does not sync yet.
+pub(crate) enum RootFilter {
+    /// The root has a filter file whose rules are not confirmed yet.
+    Waiting,
+    Ready(PathFilter),
+}
+
 /// Result of a sync cycle — tells the event loop whether we changed anything
 /// on Box so it can suppress the resulting remote watcher echo.
 #[derive(Debug, Default)]
@@ -90,6 +97,31 @@ impl SyncEngine {
         }
     }
 
+    /// The filter of a root for one side. Without a filter file this is the
+    /// configured include/exclude filter; with one it is only usable once
+    /// confirmed rules are stored for exactly this path and filter file.
+    /// Read-only, so it is safe on a read-only pool.
+    pub(crate) async fn root_filter(&self, root_index: i64, side: Side) -> Result<RootFilter> {
+        let root = &self.config.sync[root_index as usize];
+        let filter = PathFilter::new(root, side);
+        let Some(filter_file) = root.filter_rel() else {
+            return Ok(RootFilter::Ready(filter));
+        };
+        let confirmed = state::get_filter_state(&self.pool, root_index)
+            .await?
+            .filter(|st| {
+                st.local_path == root.local_path.display().to_string()
+                    && st.filter_file == filter_file
+            })
+            .and_then(|st| st.confirmed_rules);
+        Ok(match confirmed {
+            Some(rules) => {
+                RootFilter::Ready(filter.with_rules(&filter::FilterRules::from_normalized(&rules)))
+            }
+            None => RootFilter::Waiting,
+        })
+    }
+
     /// Dry-run: walk trees, reconcile, and return actions per root without executing.
     pub async fn dry_run(&self) -> Vec<(usize, Result<Vec<SyncAction>>)> {
         let mut results = Vec::new();
@@ -98,13 +130,16 @@ impl SyncEngine {
             let base_path = &root.local_path;
 
             let result = async {
+                let (RootFilter::Ready(local_filter), RootFilter::Ready(remote_filter)) = (
+                    self.root_filter(root_index, Side::Local).await?,
+                    self.root_filter(root_index, Side::Remote).await?,
+                ) else {
+                    return Ok(Vec::new());
+                };
+
                 // 1. Walk the remote tree
                 let mut remote_tree = self
-                    .walk_remote_tree(
-                        &root.box_folder_id,
-                        "",
-                        &PathFilter::new(root, Side::Remote),
-                    )
+                    .walk_remote_tree(&root.box_folder_id, "", &remote_filter)
                     .await?;
 
                 // 2. Load DB baseline
@@ -115,7 +150,6 @@ impl SyncEngine {
                     .collect();
 
                 // 3. Walk the local tree
-                let local_filter = PathFilter::new(root, Side::Local);
                 let mut local_tree = self
                     .walk_local_tree(base_path, &local_filter, &db_by_path, true)
                     .await?;
@@ -162,12 +196,25 @@ impl SyncEngine {
         let root = &self.config.sync[root_index as usize];
         let base_path = &root.local_path;
 
+        // A root whose filter file is not confirmed yet syncs nothing; this
+        // runs before the vanished-root gate so a waiting root is never suspended.
+        let (RootFilter::Ready(local_filter), RootFilter::Ready(remote_filter)) = (
+            self.root_filter(root_index, Side::Local).await?,
+            self.root_filter(root_index, Side::Remote).await?,
+        ) else {
+            tracing::info!(
+                root = %base_path.display(),
+                filter_file = root.filter_rel().as_deref().unwrap_or(""),
+                "waiting for the filter file to be confirmed, not syncing"
+            );
+            return Ok(SyncOutcome::default());
+        };
+
         // --- Vanished-root safety gate (runs BEFORE any create_dir_all) ---
         let db_entries = state::get_all_for_root(&self.pool, root_index).await?;
         let db_count = db_entries.len() as u64;
         let already_suspended = state::is_suspended(&self.pool, root_index).await?;
-        let local_excludes = root.local_excludes();
-        let has_content = self.root_has_content(base_path, &local_excludes).await;
+        let has_content = root_has_content_at(base_path, &local_filter).await;
 
         match reconciler::evaluate_root_guard(db_count, already_suspended, has_content) {
             reconciler::RootGuard::Suspend(reason) => {
@@ -205,11 +252,7 @@ impl SyncEngine {
         // 1. Walk the remote tree
         tracing::debug!("walking remote tree");
         let mut remote_tree = self
-            .walk_remote_tree(
-                &root.box_folder_id,
-                "",
-                &PathFilter::new(root, Side::Remote),
-            )
+            .walk_remote_tree(&root.box_folder_id, "", &remote_filter)
             .await?;
         tracing::debug!(count = remote_tree.len(), "remote entries found");
 
@@ -222,7 +265,6 @@ impl SyncEngine {
 
         // 3. Walk the local tree (skips SHA1 for files unchanged since last sync)
         tracing::debug!("walking local tree");
-        let local_filter = PathFilter::new(root, Side::Local);
         let mut local_tree = self
             .walk_local_tree(base_path, &local_filter, &db_by_path, true)
             .await?;
@@ -1119,6 +1161,13 @@ impl SyncEngine {
         relative_path: &str,
     ) -> Result<bool> {
         let root = &self.config.sync[root_index as usize];
+        let RootFilter::Ready(filter) = self.root_filter(root_index, side).await? else {
+            tracing::debug!(
+                root_index,
+                "filter file not confirmed, skipping targeted sync"
+            );
+            return Ok(false);
+        };
         let full = sync_path::local_path(&root.local_path, relative_path, self.charset());
         let is_dir = match tokio::fs::symlink_metadata(&full).await {
             Ok(m) => m.is_dir(),
@@ -1126,7 +1175,7 @@ impl SyncEngine {
                 .await?
                 .is_some_and(|e| e.entry_type == "folder"),
         };
-        let verdict = PathFilter::new(root, side).verdict(relative_path, is_dir);
+        let verdict = filter.verdict(relative_path, is_dir);
         if verdict != Verdict::Sync {
             tracing::debug!(path = %relative_path, ?verdict, "filtered, skipping targeted sync");
         }
@@ -1160,8 +1209,11 @@ impl SyncEngine {
             return Ok(SyncOutcome::default());
         }
         let db_count = state::get_all_for_root(&self.pool, root_index).await?.len() as u64;
-        let local_excludes = root.local_excludes();
-        let has_content = self.root_has_content(base_path, &local_excludes).await;
+        let RootFilter::Ready(local_filter) = self.root_filter(root_index, Side::Local).await?
+        else {
+            return Ok(SyncOutcome::default());
+        };
+        let has_content = root_has_content_at(base_path, &local_filter).await;
         if let reconciler::RootGuard::Suspend(reason) =
             reconciler::evaluate_root_guard(db_count, false, has_content)
         {
@@ -1772,11 +1824,6 @@ impl SyncEngine {
         Ok(outcome)
     }
 
-    /// Whether the given root has real local content (see `root_has_content_at`).
-    async fn root_has_content(&self, base_path: &Path, excludes: &[String]) -> bool {
-        root_has_content_at(base_path, excludes).await
-    }
-
     /// Best-effort: write the `00-BOXYNCD-ALERT.txt` breadcrumb into the local
     /// root (only if the root folder exists) and upload a copy to the Box
     /// folder root, so a user sees the alert whether they look at the
@@ -2042,24 +2089,38 @@ async fn write_local_alert(base_path: &Path, body: &str) -> bool {
     }
 }
 
-/// Shallow check: does `base_path` contain at least one direct child that is
-/// neither excluded nor the alert breadcrumb? Missing/unreadable dir => false.
-/// Deliberately non-recursive so it is cheap to call on every watcher event.
-async fn root_has_content_at(base_path: &Path, excludes: &[String]) -> bool {
-    let mut rd = match tokio::fs::read_dir(base_path).await {
-        Ok(rd) => rd,
-        Err(_) => return false, // missing or unreadable
-    };
-    while let Ok(Some(entry)) = rd.next_entry().await {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name == reconciler::ALERT_FILENAME {
-            continue;
+/// Shallow check: does one of the filter's probe folders under `base_path`
+/// hold at least one child the filter allows? A pass-through folder counts: the
+/// probe asks whether the shared folder is there, not whether a file is.
+/// Missing/unreadable dirs count as empty. Deliberately non-recursive so it
+/// is cheap to call on every watcher event.
+async fn root_has_content_at(base_path: &Path, filter: &PathFilter) -> bool {
+    let mut probes = filter.probe_dirs();
+    if probes.is_empty() {
+        probes.push(String::new());
+    }
+    for dir in probes {
+        let full = if dir.is_empty() {
+            base_path.to_path_buf()
+        } else {
+            base_path.join(&dir)
+        };
+        let Ok(mut rd) = tokio::fs::read_dir(&full).await else {
+            continue; // missing or unreadable
+        };
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let rel = if dir.is_empty() {
+                name.to_string()
+            } else {
+                format!("{dir}/{name}")
+            };
+            let is_dir = entry.file_type().await.is_ok_and(|t| t.is_dir());
+            if filter.allows(&rel, is_dir) {
+                return true;
+            }
         }
-        if excludes.iter().any(|e| e.trim_start_matches('/') == name) {
-            continue;
-        }
-        return true;
     }
     false
 }
@@ -2179,17 +2240,31 @@ mod guard_tests {
     use super::reconciler::ALERT_FILENAME;
     use super::root_has_content_at;
 
+    fn root_cfg(include: &[&str], exclude: &[&str]) -> crate::config::SyncRoot {
+        let mut r: crate::config::SyncRoot =
+            toml::from_str("local_path='/s'\nbox_folder_id='1'").unwrap();
+        if !include.is_empty() {
+            r.include = include.iter().map(|s| s.to_string()).collect();
+        }
+        r.exclude = exclude.iter().map(|s| s.to_string()).collect();
+        r
+    }
+
+    fn local_filter(include: &[&str], exclude: &[&str]) -> super::PathFilter {
+        super::PathFilter::new(&root_cfg(include, exclude), super::Side::Local)
+    }
+
     #[tokio::test]
     async fn missing_dir_has_no_content() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("nope");
-        assert!(!root_has_content_at(&missing, &[]).await);
+        assert!(!root_has_content_at(&missing, &local_filter(&[], &[])).await);
     }
 
     #[tokio::test]
     async fn empty_dir_has_no_content() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(!root_has_content_at(dir.path(), &[]).await);
+        assert!(!root_has_content_at(dir.path(), &local_filter(&[], &[])).await);
     }
 
     #[tokio::test]
@@ -2198,7 +2273,7 @@ mod guard_tests {
         tokio::fs::write(dir.path().join(ALERT_FILENAME), b"x")
             .await
             .unwrap();
-        assert!(!root_has_content_at(dir.path(), &[]).await);
+        assert!(!root_has_content_at(dir.path(), &local_filter(&[], &[])).await);
     }
 
     #[tokio::test]
@@ -2207,8 +2282,7 @@ mod guard_tests {
         tokio::fs::create_dir(dir.path().join(".git"))
             .await
             .unwrap();
-        let excludes = vec![".git".to_string()];
-        assert!(!root_has_content_at(dir.path(), &excludes).await);
+        assert!(!root_has_content_at(dir.path(), &local_filter(&[], &[".git"])).await);
     }
 
     #[tokio::test]
@@ -2217,7 +2291,7 @@ mod guard_tests {
         tokio::fs::write(dir.path().join("hello.txt"), b"hi")
             .await
             .unwrap();
-        assert!(root_has_content_at(dir.path(), &[]).await);
+        assert!(root_has_content_at(dir.path(), &local_filter(&[], &[])).await);
     }
 
     use super::reconciler::{RootGuard, evaluate_root_guard};
@@ -2226,7 +2300,7 @@ mod guard_tests {
     async fn synced_then_emptied_root_suspends() {
         let dir = tempfile::tempdir().unwrap();
         // Simulate: DB has 5 entries, root now empty.
-        let has_content = root_has_content_at(dir.path(), &[]).await;
+        let has_content = root_has_content_at(dir.path(), &local_filter(&[], &[])).await;
         let guard = evaluate_root_guard(5, false, has_content);
         assert!(matches!(guard, RootGuard::Suspend(_)));
     }
@@ -2237,7 +2311,7 @@ mod guard_tests {
         tokio::fs::write(dir.path().join("a.txt"), b"a")
             .await
             .unwrap();
-        let has_content = root_has_content_at(dir.path(), &[]).await;
+        let has_content = root_has_content_at(dir.path(), &local_filter(&[], &[])).await;
         let guard = evaluate_root_guard(5, false, has_content);
         assert!(matches!(guard, RootGuard::Ok));
     }
@@ -2812,5 +2886,120 @@ mod guard_tests {
         assert!(!state::is_suspended(&pool, 0).await.unwrap());
         let g2 = evaluate_root_guard(5, false, true);
         assert!(matches!(g2, RootGuard::Ok));
+    }
+
+    #[tokio::test]
+    async fn probe_finds_content_below_include() {
+        let dir = tempfile::tempdir().unwrap();
+        let drawings = dir.path().join("Projects/Beta/Drawings");
+        tokio::fs::create_dir_all(&drawings).await.unwrap();
+        tokio::fs::write(drawings.join("a.dwg"), b"x")
+            .await
+            .unwrap();
+        let filter = local_filter(&["Projects/Beta/Drawings/**"], &[]);
+        assert!(root_has_content_at(dir.path(), &filter).await);
+
+        let empty = tempfile::tempdir().unwrap();
+        tokio::fs::create_dir(empty.path().join("Projects"))
+            .await
+            .unwrap();
+        assert!(!root_has_content_at(empty.path(), &filter).await);
+    }
+
+    #[tokio::test]
+    async fn probe_counts_pass_through_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        tokio::fs::create_dir(dir.path().join("a")).await.unwrap();
+        tokio::fs::write(dir.path().join("a/x.pdf"), b"x")
+            .await
+            .unwrap();
+        assert!(root_has_content_at(dir.path(), &local_filter(&["**/*.pdf"], &[])).await);
+    }
+
+    fn filter_root_config(dir: &Path) -> crate::config::Config {
+        let mut cfg = crate::config::auth_only_config();
+        let mut r = root_cfg(&[], &[]);
+        r.local_path = dir.to_path_buf();
+        r.filter_file = Some("sync-filter.txt".into());
+        cfg.sync.push(r);
+        cfg
+    }
+
+    #[tokio::test]
+    async fn waiting_root_syncs_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        tokio::fs::write(root.path().join("a.txt"), b"a")
+            .await
+            .unwrap();
+        let pool = mem_pool().await;
+        let engine =
+            offline_engine_with(pool.clone(), tokens.path(), filter_root_config(root.path()));
+        let mut e = entry("a.txt");
+        e.sync_root_index = 0;
+        state::upsert(&pool, &e).await.unwrap();
+
+        assert!(matches!(
+            engine.root_filter(0, super::Side::Local).await.unwrap(),
+            super::RootFilter::Waiting
+        ));
+        engine.sync_root(0).await.unwrap();
+        assert!(!state::is_suspended(&pool, 0).await.unwrap());
+        engine.sync_local_change(0, "a.txt").await.unwrap();
+        assert!(engine.dry_run().await.remove(0).1.unwrap().is_empty());
+        assert_eq!(state::get_all_for_root(&pool, 0).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn waiting_root_is_never_suspended() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        let pool = mem_pool().await;
+        let engine =
+            offline_engine_with(pool.clone(), tokens.path(), filter_root_config(root.path()));
+        for i in 0..5 {
+            let mut e = entry(&format!("f{i}.txt"));
+            e.sync_root_index = 0;
+            state::upsert(&pool, &e).await.unwrap();
+        }
+        engine.sync_root(0).await.unwrap();
+        assert!(!state::is_suspended(&pool, 0).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn confirmed_root_is_ready_and_stale_binding_is_waiting() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        let pool = mem_pool().await;
+        let engine =
+            offline_engine_with(pool.clone(), tokens.path(), filter_root_config(root.path()));
+        let lp = root.path().display().to_string();
+
+        // Confirmed for another filter file: still waiting.
+        state::bind_filter_state(&pool, 0, &lp, "other.txt")
+            .await
+            .unwrap();
+        state::confirm_filter(&pool, 0, "INC a/**", "key", "2026-12-14T00:00:00Z")
+            .await
+            .unwrap();
+        assert!(matches!(
+            engine.root_filter(0, super::Side::Local).await.unwrap(),
+            super::RootFilter::Waiting
+        ));
+
+        // Matching binding with confirmed rules: ready and narrowed.
+        state::bind_filter_state(&pool, 0, &lp, "sync-filter.txt")
+            .await
+            .unwrap();
+        state::confirm_filter(&pool, 0, "INC a/**", "key", "2026-12-14T00:00:00Z")
+            .await
+            .unwrap();
+        match engine.root_filter(0, super::Side::Local).await.unwrap() {
+            super::RootFilter::Ready(f) => {
+                assert!(f.allows("a/x.txt", false));
+                assert!(!f.allows("b/x.txt", false));
+            }
+            super::RootFilter::Waiting => panic!("expected ready"),
+        }
     }
 }

@@ -351,9 +351,7 @@ pub async fn list_suspended(pool: &SqlitePool) -> Result<Vec<SuspendedRoot>> {
 }
 
 /// Per-root state of the sync filter file (confirmed rules and last report).
-// Used by the filter reconciler (Task 7) and the status/report code (Task 9).
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub struct FilterState {
     pub sync_root_index: i64,
     pub local_path: String,
@@ -383,8 +381,6 @@ fn filter_state_from_row(r: &sqlx::sqlite::SqliteRow) -> FilterState {
 }
 
 /// Load the filter state of a root, if it has one.
-// Used by Task 7 (filter reconciler).
-#[allow(dead_code)]
 pub async fn get_filter_state(pool: &SqlitePool, root_index: i64) -> Result<Option<FilterState>> {
     let row = sqlx::query("SELECT * FROM sync_filter_state WHERE sync_root_index = ?")
         .bind(root_index)
