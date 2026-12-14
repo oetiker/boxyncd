@@ -1211,8 +1211,24 @@ impl SyncEngine {
         let verdict = filter.verdict(relative_path, is_dir);
         if verdict != Verdict::Sync {
             tracing::debug!(path = %relative_path, ?verdict, "filtered, skipping targeted sync");
+            return Ok(false);
         }
-        Ok(verdict == Verdict::Sync)
+        // A folder boxyncd made for its filter file syncs like a
+        // pass-through folder; the full sync decides once it holds more.
+        if is_dir
+            && side == Side::Local
+            && state::get_by_path(&self.pool, root_index, relative_path)
+                .await?
+                .is_none()
+            && control_only_folder(&root.local_path, relative_path, &filter, self.charset()).await
+        {
+            tracing::debug!(
+                path = %relative_path,
+                "folder holds only boxyncd control files, skipping targeted sync"
+            );
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     // ── Targeted (per-file) sync ────────────────────────────────────
@@ -2202,6 +2218,52 @@ async fn root_has_content_at(base_path: &Path, filter: &PathFilter) -> bool {
     false
 }
 
+/// Whether local folder `rel` holds nothing boxyncd syncs, only control
+/// files (the filter file, its report, an alert file), or is on the way to
+/// the filter file. Stops at the first entry the filter syncs. An unreadable
+/// folder does not count as control-only.
+async fn control_only_folder(
+    base_path: &Path,
+    rel: &str,
+    filter: &PathFilter,
+    charset: sync_path::LegacyCharset,
+) -> bool {
+    let mut has_control = filter.leads_to_control_file(rel);
+    let mut stack = vec![sync_path::local_path(base_path, rel, charset)];
+    while let Some(dir) = stack.pop() {
+        let Ok(mut rd) = tokio::fs::read_dir(&dir).await else {
+            return false;
+        };
+        loop {
+            let entry = match rd.next_entry().await {
+                Ok(Some(entry)) => entry,
+                Ok(None) => break,
+                Err(_) => return false,
+            };
+            let path = entry.path();
+            let Ok(meta) = tokio::fs::symlink_metadata(&path).await else {
+                continue;
+            };
+            if meta.is_symlink() {
+                continue;
+            }
+            let Ok(child) = sync_path::relative_path(base_path, &path, charset) else {
+                return false;
+            };
+            if filter.is_control_file(&child) {
+                has_control = true;
+                continue;
+            }
+            match filter.verdict(&child, meta.is_dir()) {
+                Verdict::Sync => return false,
+                Verdict::PassThrough => stack.push(path),
+                Verdict::Skip => {}
+            }
+        }
+    }
+    has_control
+}
+
 /// Tracked relative paths that are absent on local disk (files and folders).
 async fn missing_tracked_paths(
     base_path: &Path,
@@ -3126,6 +3188,122 @@ mod guard_tests {
         r.filter_file = Some("sync-filter.txt".into());
         cfg.sync.push(r);
         cfg
+    }
+
+    fn sub_filter_engine(root: &Path, tokens: &Path, pool: sqlx::SqlitePool) -> super::SyncEngine {
+        let mut cfg = crate::config::auth_only_config();
+        let mut r = root_cfg(&["*"], &[]);
+        r.local_path = root.to_path_buf();
+        r.filter_file = Some("share/boxyncd-filter.txt".into());
+        cfg.sync.push(r);
+        offline_engine_with(pool, tokens, cfg)
+    }
+
+    async fn confirm_all(pool: &sqlx::SqlitePool, root: &Path) {
+        let lp = root.display().to_string();
+        state::bind_filter_state(pool, 0, &lp, "share/boxyncd-filter.txt")
+            .await
+            .unwrap();
+        state::confirm_filter(pool, 0, "INC *", "key", "2026-12-14T00:00:00Z")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn targeted_control_only_folder_is_not_synced() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        let p = root.path();
+        let pool = mem_pool().await;
+        let engine = sub_filter_engine(p, tokens.path(), pool.clone());
+        confirm_all(&pool, p).await;
+        let allowed = |rel: &'static str| {
+            let engine = &engine;
+            async move {
+                engine
+                    .targeted_path_allowed(0, super::Side::Local, rel)
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // Created for the filter file, before and after the file is written.
+        tokio::fs::create_dir(p.join("share")).await.unwrap();
+        assert!(!allowed("share").await);
+        tokio::fs::write(p.join("share/boxyncd-filter.txt"), b"INC *")
+            .await
+            .unwrap();
+        tokio::fs::write(p.join("share/boxyncd-filter-report.txt"), b"r")
+            .await
+            .unwrap();
+        assert!(!allowed("share").await);
+
+        // Any other folder, even an empty one, syncs as before.
+        tokio::fs::create_dir(p.join("empty")).await.unwrap();
+        assert!(allowed("empty").await);
+
+        // A synced entry below makes the folder sync.
+        tokio::fs::create_dir(p.join("share/sub")).await.unwrap();
+        assert!(allowed("share").await);
+        tokio::fs::remove_dir(p.join("share/sub")).await.unwrap();
+        tokio::fs::write(p.join("share/notes.txt"), b"n")
+            .await
+            .unwrap();
+        assert!(allowed("share").await);
+        tokio::fs::remove_file(p.join("share/notes.txt"))
+            .await
+            .unwrap();
+        assert!(!allowed("share").await);
+
+        // A folder boxyncd already syncs keeps syncing.
+        let mut e = entry("share");
+        e.sync_root_index = 0;
+        e.entry_type = "folder".into();
+        state::upsert(&pool, &e).await.unwrap();
+        assert!(allowed("share").await);
+    }
+
+    #[tokio::test]
+    async fn full_walk_drops_control_only_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        let p = root.path();
+        tokio::fs::create_dir(p.join("share")).await.unwrap();
+        tokio::fs::write(p.join("share/boxyncd-filter.txt"), b"INC *")
+            .await
+            .unwrap();
+        tokio::fs::write(p.join("share/boxyncd-filter-report.txt"), b"r")
+            .await
+            .unwrap();
+        tokio::fs::write(p.join("a.txt"), b"a").await.unwrap();
+        let pool = mem_pool().await;
+        let engine = sub_filter_engine(p, tokens.path(), pool.clone());
+        confirm_all(&pool, p).await;
+        let super::RootFilter::Ready(filter) =
+            engine.root_filter(0, super::Side::Local).await.unwrap()
+        else {
+            panic!("expected ready");
+        };
+
+        let (mut local, unsynced) = engine
+            .walk_local_tree(p, &filter, &std::collections::HashMap::new(), true)
+            .await
+            .unwrap();
+        let mut remote = Vec::new();
+        filter.prune_pass_through(&mut local, &mut remote);
+        super::reconciler::prune_unsynced_only_dirs(
+            &mut local,
+            &mut remote,
+            &[],
+            &unsynced,
+            &super::UnsyncedDirs::new(),
+        );
+        let got: Vec<&str> = local.iter().map(|e| e.relative_path.as_str()).collect();
+        assert_eq!(got, ["a.txt"]);
+
+        // The vanished-root probe counts it like a pass-through folder.
+        tokio::fs::remove_file(p.join("a.txt")).await.unwrap();
+        assert!(root_has_content_at(p, &filter).await);
     }
 
     #[tokio::test]

@@ -305,9 +305,20 @@ impl PathFilter {
         self
     }
 
+    /// Whether `path` is a file boxyncd manages itself: the filter file,
+    /// its report or an alert file.
+    pub fn is_control_file(&self, path: &str) -> bool {
+        is_alert_path(path) || self.control_files.iter().any(|c| c == path)
+    }
+
+    /// Whether folder `dir` lies on the way to the filter file or its report.
+    pub fn leads_to_control_file(&self, dir: &str) -> bool {
+        let prefix = format!("{dir}/");
+        self.control_files.iter().any(|c| c.starts_with(&prefix))
+    }
+
     pub fn verdict(&self, path: &str, is_dir: bool) -> Verdict {
-        if is_alert_path(path)
-            || self.control_files.iter().any(|c| c == path)
+        if self.is_control_file(path)
             || self.excludes.any_match(path)
             || self.file_excludes.any_match(path)
         {
@@ -429,6 +440,19 @@ mod tests {
         assert!(!f.allows("boxyncd-filter.txt", false));
         assert!(!f.allows("boxyncd-filter-report.txt", false));
         assert!(!f.allows("Projects/Alpha/00-BOXYNCD-ALERT.txt", false));
+    }
+
+    #[test]
+    fn folders_leading_to_control_files() {
+        let root = root_with(&["*"], &[], Some("share/sub/f.txt"));
+        let f = PathFilter::new(&root, Side::Local);
+        assert!(f.leads_to_control_file("share"));
+        assert!(f.leads_to_control_file("share/sub"));
+        assert!(!f.leads_to_control_file("sha"));
+        assert!(!f.leads_to_control_file("share/sub/f.txt"));
+        assert!(f.is_control_file("share/sub/f-report.txt"));
+        assert!(f.is_control_file("x/00-BOXYNCD-ALERT.txt"));
+        assert!(!f.is_control_file("share/sub/g.txt"));
     }
 
     #[test]
