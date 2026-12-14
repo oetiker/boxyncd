@@ -4,7 +4,12 @@ mod smf;
 #[cfg(target_os = "illumos")]
 pub use smf::{install, log, status, uninstall};
 
-#[cfg(not(target_os = "illumos"))]
+#[cfg(target_os = "linux")]
 mod systemd;
-#[cfg(not(target_os = "illumos"))]
+#[cfg(target_os = "linux")]
 pub use systemd::{install, log, status, uninstall};
+
+#[cfg(not(any(target_os = "linux", target_os = "illumos")))]
+mod unsupported;
+#[cfg(not(any(target_os = "linux", target_os = "illumos")))]
+pub use unsupported::{install, log, status, uninstall};

@@ -1,8 +1,10 @@
 # Changelog
 
-## Unreleased
+## [Unreleased]
 
 ### New
+
+- Releases carry archives for macOS on Intel and Apple Silicon. On macOS, `boxyncd service install`, `uninstall`, `status` and `log` stop with `boxyncd service is not supported on macos`; start `boxyncd start` from your own service manager there.
 
 ### Changed
 

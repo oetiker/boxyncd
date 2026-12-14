@@ -285,6 +285,7 @@ fn offer_create_config(path: &Path) -> Result<bool> {
 /// Local paths of the sync roots in the config file, for `service install`.
 /// Unlike `load_config` this needs no credentials and never prompts; a
 /// missing or unreadable file yields an error the caller can report.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn sync_root_paths(path: Option<&Path>) -> Result<Vec<PathBuf>> {
     #[derive(Deserialize)]
     struct Roots {
