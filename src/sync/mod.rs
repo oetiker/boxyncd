@@ -246,7 +246,9 @@ impl SyncEngine {
                 // Write the breadcrumb once it has reached Box; until then
                 // retry on every pass (the network may not be up at boot).
                 if !state::alert_written(&self.pool, root_index).await?
-                    && self.write_alert_files(root_index, db_count, &reason).await
+                    && self
+                        .write_alert_files(root_index, db_count, &reason, &local_filter)
+                        .await
                 {
                     state::mark_alert_written(&self.pool, root_index).await?;
                 }
@@ -1336,7 +1338,9 @@ impl SyncEngine {
             );
             state::suspend(&self.pool, root_index, &reason).await?;
             if !state::alert_written(&self.pool, root_index).await?
-                && self.write_alert_files(root_index, db_count, &reason).await
+                && self
+                    .write_alert_files(root_index, db_count, &reason, &local_filter)
+                    .await
             {
                 state::mark_alert_written(&self.pool, root_index).await?;
             }
@@ -1975,7 +1979,13 @@ impl SyncEngine {
     /// filesystem or the Box UI.
     /// Returns true once the Box copy is in place; the caller then sets the
     /// `alert_written` flag so this runs once per trip.
-    async fn write_alert_files(&self, root_index: i64, tracked_count: u64, reason: &str) -> bool {
+    async fn write_alert_files(
+        &self,
+        root_index: i64,
+        tracked_count: u64,
+        reason: &str,
+        local_filter: &PathFilter,
+    ) -> bool {
         let root = &self.config.sync[root_index as usize];
         let base_path = &root.local_path;
         let now = chrono::Utc::now().to_rfc3339();
@@ -2011,7 +2021,7 @@ impl SyncEngine {
             cli = self.config.cli_prefix(),
         );
 
-        write_local_alert(base_path, &body).await;
+        write_local_alert(base_path, &body, local_filter, self.charset()).await;
 
         // Box copy (best-effort), uploaded from memory so it does not depend
         // on the local copy.
@@ -2217,11 +2227,17 @@ fn action_path(action: &SyncAction) -> Option<&str> {
     }
 }
 
-/// Write the alert breadcrumb into `base_path` if that folder exists. Never
-/// creates it: on fugu (2026-12-05) the ZFS dataset holding the root was not
+/// Write the alert breadcrumb into `base_path` only if that folder exists and
+/// holds content other than boxyncd's own control files. Never creates it: on fugu (2026-12-05) the ZFS dataset holding the root was not
 /// mounted, and creating the root on the bare mount point made it non-empty,
-/// so `zfs mount` of the real dataset failed. Returns true if written.
-async fn write_local_alert(base_path: &Path, body: &str) -> bool {
+/// so `zfs mount` of the real dataset failed. An existing but empty mount
+/// point is just as unmounted, so the same holds for it. Returns true if written.
+async fn write_local_alert(
+    base_path: &Path,
+    body: &str,
+    filter: &PathFilter,
+    charset: sync_path::LegacyCharset,
+) -> bool {
     let is_dir = tokio::fs::metadata(base_path)
         .await
         .is_ok_and(|m| m.is_dir());
@@ -2229,6 +2245,13 @@ async fn write_local_alert(base_path: &Path, body: &str) -> bool {
         tracing::warn!(
             root = %base_path.display(),
             "sync root folder is missing; not creating it, alert goes to the log and Box only"
+        );
+        return false;
+    }
+    if !root_has_content_at(base_path, filter, charset).await {
+        tracing::warn!(
+            root = %base_path.display(),
+            "sync root folder holds no content; not writing the alert into it, alert goes to the log and Box only"
         );
         return false;
     }
@@ -2832,6 +2855,9 @@ mod guard_tests {
 
         // No Box tokens: the upload fails, so the flag must stay unset and
         // the next pass must try again.
+        tokio::fs::write(root.path().join("keep.txt"), b"x")
+            .await
+            .unwrap();
         engine.sync_root(0).await.unwrap();
         assert!(!state::alert_written(&pool, 0).await.unwrap());
 
@@ -2849,14 +2875,56 @@ mod guard_tests {
     async fn local_alert_never_creates_missing_root() {
         let parent = tempfile::tempdir().unwrap();
         let root = parent.path().join("SPEAG_USA");
-        assert!(!super::write_local_alert(&root, "alert").await);
+        assert!(
+            !super::write_local_alert(&root, "alert", &local_filter(&[], &[]), Default::default())
+                .await
+        );
         assert!(!root.exists(), "missing root must not be created");
+    }
+
+    #[tokio::test]
+    async fn local_alert_never_written_into_empty_root() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(
+            !super::write_local_alert(
+                root.path(),
+                "alert",
+                &local_filter(&[], &[]),
+                Default::default()
+            )
+            .await
+        );
+        assert!(!root.path().join(ALERT_FILENAME).exists());
+        // A root holding only an earlier alert file counts as empty too.
+        tokio::fs::write(root.path().join(ALERT_FILENAME), b"old")
+            .await
+            .unwrap();
+        assert!(
+            !super::write_local_alert(
+                root.path(),
+                "alert",
+                &local_filter(&[], &[]),
+                Default::default()
+            )
+            .await
+        );
     }
 
     #[tokio::test]
     async fn local_alert_written_into_existing_root() {
         let root = tempfile::tempdir().unwrap();
-        assert!(super::write_local_alert(root.path(), "alert").await);
+        tokio::fs::write(root.path().join("keep.txt"), b"x")
+            .await
+            .unwrap();
+        assert!(
+            super::write_local_alert(
+                root.path(),
+                "alert",
+                &local_filter(&[], &[]),
+                Default::default()
+            )
+            .await
+        );
         let got = tokio::fs::read_to_string(root.path().join(ALERT_FILENAME))
             .await
             .unwrap();
