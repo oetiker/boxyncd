@@ -256,28 +256,33 @@ impl SyncEngine {
             ReportStatus::NotActive
         };
         let reported_key = (status != ReportStatus::Errors).then_some(key.as_str());
+        // After an activation a failing report must not leave the old
+        // "NOT ACTIVE" report on disk: write one without the numbers.
+        let mut data_error: Option<String> = None;
         let data = match status {
-            ReportStatus::Errors => Some(None),
+            ReportStatus::Errors => None,
             _ => match self.report_data(root_index, &parsed.rules).await {
-                Ok(d) => Some(Some(d)),
+                Ok(d) => Some(d),
                 Err(e) if activated => {
                     tracing::error!(
                         root = %root.local_path.display(),
-                        error = %e,
+                        error = format!("{e:#}"),
                         "cannot build the filter report"
                     );
+                    data_error = Some(format!("{e:#}"));
                     None
                 }
                 Err(e) => return Err(e),
             },
         };
-        if let Some(data) = data {
+        {
             let text = filter_report::render(&ReportInput {
                 status,
                 generated_at: now,
                 root: &root.local_path,
                 filter_rel: &filter_rel,
                 data: data.as_ref(),
+                data_error: data_error.as_deref(),
                 rules: &parsed.rules,
                 errors: &parsed.errors,
                 key: reported_key,
@@ -520,6 +525,29 @@ mod tests {
             trashed_at: None,
             trash_path: None,
         }
+    }
+
+    #[tokio::test]
+    async fn activation_with_failing_report_data_still_reports_active() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new(FILTER).await;
+        std::fs::create_dir(f.path("locked")).unwrap();
+        f.engine.prepare_filters().await.unwrap();
+        f.write(FILTER, "INC locked\n");
+        assert!(!f.process().await);
+        assert!(f.report().starts_with("STATUS: NOT ACTIVE"));
+        let key = f.key("INC locked\n");
+        // The folder becomes unreadable, so the report data cannot be built.
+        std::fs::set_permissions(f.path("locked"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        f.write(FILTER, &format!("INC locked\nCNF {key}\n"));
+        let activated = f.process().await;
+        std::fs::set_permissions(f.path("locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(activated);
+        let report = f.report();
+        assert!(report.starts_with("STATUS: ACTIVE"), "{report}");
+        assert!(report.contains("could not be computed"), "{report}");
+        assert!(report.contains("INC locked"), "{report}");
+        assert!(report.contains(&key), "{report}");
     }
 
     #[tokio::test]

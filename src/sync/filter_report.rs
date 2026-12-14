@@ -190,6 +190,8 @@ pub struct ReportInput<'a> {
     pub root: &'a Path,
     pub filter_rel: &'a str,
     pub data: Option<&'a ReportData>,
+    /// Why `data` is missing although the file has no errors.
+    pub data_error: Option<&'a str>,
     pub rules: &'a FilterRules,
     pub errors: &'a [LineError],
     pub key: Option<&'a str>,
@@ -314,9 +316,21 @@ pub fn render(input: &ReportInput) -> String {
                 counts_line(&mut out, top, c);
             }
         }
-        None => {
-            let _ = writeln!(out, "  No numbers: the file has errors.");
-        }
+        None => match input.data_error {
+            Some(err) => {
+                let _ = writeln!(out, "  The amounts of data could not be computed: {err}");
+                if let Some(key) = input.key {
+                    let _ = writeln!(
+                        out,
+                        "  Rules confirmed with key {key} at {}.",
+                        input.generated_at.format("%Y-%m-%d %H:%M:%S UTC")
+                    );
+                }
+            }
+            None => {
+                let _ = writeln!(out, "  No numbers: the file has errors.");
+            }
+        },
     }
 
     // 4. Rules and errors
@@ -559,6 +573,7 @@ mod tests {
             generated_at: DateTime::from_timestamp(0, 0).unwrap(),
             root: Path::new("/s"),
             filter_rel: "filter.txt",
+            data_error: None,
             data,
             rules,
             errors,
