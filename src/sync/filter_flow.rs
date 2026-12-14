@@ -13,7 +13,7 @@ use tokio::io::AsyncWriteExt;
 use super::filter::{self, Activation, FilterRules, ParsedFilter, PathFilter, ReportedKey, Side};
 use super::filter_report::{self, ReportData, ReportInput, ReportStatus};
 use super::state::{self, FilterState};
-use super::{RootFilter, SyncEngine, SyncEntry};
+use super::{RootFilter, SyncEngine, SyncEntry, control_only_folder};
 
 /// What processing a filter file changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +124,39 @@ impl SyncEngine {
         if tokio::fs::symlink_metadata(&path).await.is_ok() {
             return Ok(());
         }
+        // A root that tracks files but holds nothing except control files
+        // looks like a mount point whose file system is not mounted. Writing
+        // there would make the later mount fail, and a folder made for the
+        // filter file must not look like content to the vanished-root guard.
+        if !state::get_all_for_root(&self.pool, root_index)
+            .await?
+            .is_empty()
+            && !holds_more_than_control_files(
+                &root.local_path,
+                &PathFilter::new(root, Side::Local),
+                self.charset(),
+            )
+            .await
+        {
+            if self
+                .held_filter_files
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(root_index)
+            {
+                tracing::warn!(
+                    root = %root.local_path.display(),
+                    path = %path.display(),
+                    "not writing the filter file: the sync folder is empty although boxyncd \
+                     tracks files in it (file system not mounted?)"
+                );
+            }
+            return Ok(());
+        }
+        self.held_filter_files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&root_index);
 
         let mut dir = root.local_path.clone();
         let mut parts: Vec<&str> = filter_rel.split('/').collect();
@@ -194,6 +227,17 @@ impl SyncEngine {
         let report_path = root.local_path.join(&report_rel);
         let bytes = match tokio::fs::read(&filter_path).await {
             Ok(b) => b,
+            // ensure_filter_file already said why it is missing.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && self
+                        .held_filter_files
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains(&root_index) =>
+            {
+                return Ok(inactive);
+            }
             Err(e) => {
                 tracing::error!(
                     path = %filter_path.display(),
@@ -419,6 +463,34 @@ fn adopt_owner(path: &Path, from_dir: &Path) {
             "cannot give the file the owner of its folder"
         );
     }
+}
+
+/// Whether the top level of `base` holds anything other than control files
+/// and folders that hold only control files. A missing or unreadable folder
+/// holds nothing.
+async fn holds_more_than_control_files(
+    base: &Path,
+    filter: &PathFilter,
+    charset: crate::util::path::LegacyCharset,
+) -> bool {
+    let Ok(mut rd) = tokio::fs::read_dir(base).await else {
+        return false;
+    };
+    while let Ok(Some(entry)) = rd.next_entry().await {
+        let (name, _) = crate::util::path::name_to_key(&entry.file_name(), charset);
+        if filter.is_control_file(&name) {
+            continue;
+        }
+        let is_dir = entry.file_type().await.is_ok_and(|t| t.is_dir());
+        if is_dir
+            && filter.leads_to_control_file(&name)
+            && control_only_folder(base, &name, filter, charset).await
+        {
+            continue;
+        }
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]
