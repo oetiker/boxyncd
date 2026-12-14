@@ -16,6 +16,7 @@ use tokio::sync::Semaphore;
 
 use crate::box_api::BoxClient;
 use crate::config::Config;
+use crate::util::glob::PatternSet;
 use crate::util::{hash, path as sync_path};
 
 use reconciler::{LocalEntry, RemoteEntry, SyncAction};
@@ -111,7 +112,7 @@ impl SyncEngine {
                 // 3. Walk the local tree
                 let local_excludes = root.local_excludes();
                 let local_tree = self
-                    .walk_local_tree(base_path, &local_excludes, &db_by_path)
+                    .walk_local_tree(base_path, &PatternSet::new(&local_excludes), &db_by_path)
                     .await?;
 
                 // 4. Reconcile (no execution)
@@ -212,7 +213,7 @@ impl SyncEngine {
         // 3. Walk the local tree (skips SHA1 for files unchanged since last sync)
         tracing::debug!("walking local tree");
         let local_tree = self
-            .walk_local_tree(base_path, &local_excludes, &db_by_path)
+            .walk_local_tree(base_path, &PatternSet::new(&local_excludes), &db_by_path)
             .await?;
         tracing::debug!(count = local_tree.len(), "local entries found");
 
@@ -356,7 +357,7 @@ impl SyncEngine {
     ) -> Result<Vec<RemoteEntry>> {
         let api_sem = Arc::new(Semaphore::new(4));
         let client = Arc::clone(&self.client);
-        let exclude: Arc<[String]> = exclude.to_vec().into();
+        let exclude = Arc::new(PatternSet::new(exclude));
         let mut entries = Vec::new();
         let mut join_set = tokio::task::JoinSet::new();
 
@@ -398,7 +399,7 @@ impl SyncEngine {
     async fn walk_local_tree<'a>(
         &self,
         base_path: &Path,
-        exclude: &[String],
+        exclude: &PatternSet,
         db_by_path: &std::collections::HashMap<&'a str, &'a SyncEntry>,
     ) -> Result<Vec<LocalEntry>> {
         let mut entries = Vec::new();
@@ -411,7 +412,7 @@ impl SyncEngine {
         &'a self,
         base_path: &'a Path,
         dir: &'a Path,
-        exclude: &'a [String],
+        exclude: &'a PatternSet,
         entries: &'a mut Vec<LocalEntry>,
         db_by_path: &'a std::collections::HashMap<&'a str, &'a SyncEntry>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
@@ -460,7 +461,7 @@ impl SyncEngine {
                 }
 
                 // Check exclude patterns
-                if sync_path::matches_exclude(&relative, exclude) {
+                if exclude.any_match(&relative) {
                     tracing::debug!(path = %relative, "excluded (local)");
                     continue;
                 }
@@ -1664,7 +1665,7 @@ async fn root_has_content_at(base_path: &Path, excludes: &[String]) -> bool {
         if name == reconciler::ALERT_FILENAME {
             continue;
         }
-        if excludes.iter().any(|e| e.as_str() == name) {
+        if excludes.iter().any(|e| e.trim_start_matches('/') == name) {
             continue;
         }
         return true;
@@ -1725,7 +1726,7 @@ async fn list_remote_folder(
     client: &BoxClient,
     folder_id: &str,
     prefix: &str,
-    exclude: &[String],
+    exclude: &PatternSet,
 ) -> Result<(Vec<RemoteEntry>, Vec<(String, String)>)> {
     let items = client.list_folder_items(folder_id).await?;
 
@@ -1743,7 +1744,7 @@ async fn list_remote_folder(
         };
 
         // Check exclude patterns
-        if sync_path::matches_exclude(&relative_path, exclude) {
+        if exclude.any_match(&relative_path) {
             tracing::debug!(path = %relative_path, "excluded (remote)");
             continue;
         }
@@ -2011,7 +2012,7 @@ mod guard_tests {
         let engine = offline_engine(mem_pool().await, tokens.path());
         let db = std::collections::HashMap::new();
         let mut keys: Vec<String> = engine
-            .walk_local_tree(p, &[], &db)
+            .walk_local_tree(p, &crate::util::glob::PatternSet::new(&[]), &db)
             .await
             .unwrap()
             .into_iter()

@@ -39,7 +39,7 @@ max_concurrent_transfers = 4
 [[sync]]
 local_path = "/home/user/BoxSync"
 box_folder_id = "0"
-exclude = ["*.tmp", ".git/**", "node_modules/**"]
+exclude = ["*.tmp", ".git", "node_modules"]
 # Optional local trash bin for remote-initiated deletions.
 # When a file is removed on Box, boxyncd moves the local copy here instead of deleting it.
 # User-initiated local deletions are NOT affected — they propagate to Box normally.
@@ -53,4 +53,4 @@ exclude = ["*.tmp", ".git/**", "node_modules/**"]
 # [[sync]]
 # local_path = "/home/user/SharedDocs"
 # box_folder_id = "123456789"
-# exclude = ["target/**"]
+# exclude = ["target"]

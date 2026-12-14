@@ -20,7 +20,7 @@ max_concurrent_transfers = 4
 [[sync]]
 local_path = "/home/user/BoxSync"
 box_folder_id = "0"
-exclude = ["*.tmp", ".git/**", "node_modules/**"]
+exclude = ["*.tmp", ".git", "node_modules"]
 remote_trash_path = ".trash"
 remote_trash_days = 30
 ```
@@ -50,6 +50,25 @@ Each `[[sync]]` block maps a local directory to a Box folder:
 - `remote_trash_days` - Days to keep trashed files before permanent deletion (default: 30)
 
 You can define multiple sync roots to sync different folder pairs.
+
+### Patterns
+
+`exclude` patterns are matched against the path relative to the sync folder, with `/` as separator.
+
+- A pattern without `/` matches at any depth, like `**/<pattern>`. A pattern with a `/` in it is anchored at the top of the sync folder. A leading `/` anchors too and is not part of the name; a trailing `/` is ignored.
+- `*` and `?` match within one path segment and never cross a `/`.
+- `**` as a whole segment matches zero or more segments.
+- A pattern that matches a folder excludes everything below it.
+- An empty pattern matches nothing.
+
+Examples:
+
+| Pattern | Excludes |
+|---------|----------|
+| `node_modules` | every folder or file named `node_modules`, at any depth |
+| `**/node_modules/**` | the same, written out |
+| `/build` | `build` at the top of the sync folder only |
+| `*.tmp` | every file ending in `.tmp`, at any depth |
 
 ### Local Trash Bin
 

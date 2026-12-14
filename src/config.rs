@@ -156,8 +156,7 @@ impl SyncRoot {
             && let Ok(rel) = resolved.strip_prefix(&self.local_path)
         {
             let rel_str = rel.to_string_lossy();
-            excludes.push(rel_str.to_string());
-            excludes.push(format!("{rel_str}/**"));
+            excludes.push(format!("/{rel_str}"));
         }
         excludes
     }
