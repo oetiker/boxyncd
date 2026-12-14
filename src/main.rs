@@ -389,7 +389,7 @@ async fn main() -> Result<()> {
                 .enumerate()
                 .map(|(i, r)| (i, r.local_path.clone()))
                 .collect();
-            let (mut local_rx, _watcher_handle) =
+            let (mut local_rx, mut watcher) =
                 sync::local_watcher::start_local_watchers(&roots, cfg.general.local_debounce_ms)?;
 
             // Start remote event watcher (single global watcher for all roots)
@@ -556,6 +556,7 @@ async fn main() -> Result<()> {
                             &mut pending,
                         )
                         .await;
+                        watcher.rewatch();
                     }
 
                     // Short delay to batch incremental changes, then process per-file
@@ -563,7 +564,10 @@ async fn main() -> Result<()> {
                         if has_pending => {
                         let rescan: Vec<usize> = pending.rescan.iter().copied().collect();
                         if !rescan.is_empty() {
-                            tracing::info!(roots = ?rescan, "full sync after lost watcher events");
+                            tracing::info!(
+                                roots = ?rescan,
+                                "full sync after lost watcher events or a removed root folder"
+                            );
                             full_sync(
                                 &engine,
                                 &pool,
@@ -574,6 +578,7 @@ async fn main() -> Result<()> {
                                 &mut pending,
                             )
                             .await;
+                            watcher.rewatch();
                         }
                         let mut local_items: Vec<(usize, String)> = pending.local.drain().collect();
                         // Sort by path depth so parent directories are processed

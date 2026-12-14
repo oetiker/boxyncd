@@ -1,4 +1,6 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -56,6 +58,8 @@ pub fn start_local_watchers(
 
     let tx_clone = tx.clone();
     let root_map_clone = root_map.clone();
+    let unwatched: Arc<Mutex<BTreeSet<usize>>> = Arc::default();
+    let unwatched_clone = unwatched.clone();
 
     // Without ACCESS_OPEN and ACCESS_CLOSE_NOWRITE, inotify is not even
     // asked for the events a read fires. NoCache: inotify pairs renames
@@ -71,6 +75,9 @@ pub fn start_local_watchers(
         move |result: DebounceEventResult| match result {
             Ok(events) => {
                 for event in events {
+                    if let Some(root) = removed_root(&event, &root_map_clone) {
+                        unwatched_clone.lock().unwrap().insert(root);
+                    }
                     for change in changes_for(&event, &root_map_clone) {
                         let _ = tx_clone.send(change);
                     }
@@ -97,14 +104,47 @@ pub fn start_local_watchers(
     Ok((
         rx,
         WatcherHandle {
-            _debouncer: debouncer,
+            debouncer,
+            roots: root_map,
+            unwatched,
         },
     ))
 }
 
 /// Handle that keeps the watcher alive. Drop to stop watching.
 pub struct WatcherHandle {
-    _debouncer: Debouncer<notify::RecommendedWatcher, NoCache>,
+    debouncer: Debouncer<notify::RecommendedWatcher, NoCache>,
+    roots: Vec<(usize, PathBuf)>,
+    /// Roots whose folder was removed or unmounted: the kernel dropped
+    /// their watch.
+    unwatched: Arc<Mutex<BTreeSet<usize>>>,
+}
+
+impl WatcherHandle {
+    /// Watch the removed roots again whose folder is back. An empty folder
+    /// is left alone: an unmounted mount point is an empty folder, and a
+    /// watch on it would not see the file system mounted over it later.
+    pub fn rewatch(&mut self) {
+        let lost: Vec<usize> = self.unwatched.lock().unwrap().iter().copied().collect();
+        for index in lost {
+            let Some((_, path)) = self.roots.iter().find(|(i, _)| *i == index) else {
+                continue;
+            };
+            let has_entries = std::fs::read_dir(path).is_ok_and(|mut d| d.next().is_some());
+            if !has_entries {
+                continue;
+            }
+            match self.debouncer.watch(path, notify::RecursiveMode::Recursive) {
+                Ok(()) => {
+                    self.unwatched.lock().unwrap().remove(&index);
+                    tracing::info!(root = %path.display(), "watching for local changes again");
+                }
+                Err(e) => {
+                    tracing::warn!(root = %path.display(), error = %e, "cannot watch the sync root again");
+                }
+            }
+        }
+    }
 }
 
 /// The changes one debounced event stands for.
@@ -127,6 +167,22 @@ fn changes_for(event: &notify::Event, roots: &[(usize, PathBuf)]) -> Vec<LocalCh
             })
             .collect();
     }
+    if let Some(root_index) = removed_root(event, roots) {
+        // Only a full sync of the root trips the vanished-root guard.
+        tracing::warn!(
+            root_index,
+            "sync root folder removed or unmounted, running a full sync"
+        );
+        return roots
+            .iter()
+            .filter(|(i, _)| *i == root_index)
+            .map(|(i, path)| LocalChange {
+                root_index: *i,
+                path: path.clone(),
+                rescan: true,
+            })
+            .collect();
+    }
     if !is_change(&event.kind) {
         return Vec::new();
     }
@@ -142,6 +198,20 @@ fn changes_for(event: &notify::Event, roots: &[(usize, PathBuf)]) -> Vec<LocalCh
             })
         })
         .collect()
+}
+
+/// The root whose own folder an event removes. notify 9 reports an
+/// unmount as `Remove(Other)` with info "unmount" for each watch, and the
+/// debouncer keeps only the event of the root; a deleted root folder gives
+/// `Remove(Folder)`. Either way the watch of that root is gone.
+fn removed_root(event: &notify::Event, roots: &[(usize, PathBuf)]) -> Option<usize> {
+    if !matches!(event.kind, EventKind::Remove(_)) {
+        return None;
+    }
+    roots
+        .iter()
+        .find(|(_, root_path)| event.paths.iter().any(|p| p == root_path))
+        .map(|(index, _)| *index)
 }
 
 /// Find which sync root a given path belongs to.
@@ -233,6 +303,73 @@ mod tests {
                 (PathBuf::from("/a/y"), false)
             ]
         );
+    }
+
+    #[test]
+    fn removed_root_asks_for_a_rescan_of_that_root() {
+        use notify::event::RemoveKind;
+        let roots = vec![(0, PathBuf::from("/a")), (1, PathBuf::from("/b"))];
+        // notify 9 reports an unmount as Remove(Other) with info "unmount".
+        let unmount = notify::Event::new(EventKind::Remove(RemoveKind::Other))
+            .set_info("unmount")
+            .add_path(PathBuf::from("/b"));
+        let deleted =
+            notify::Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(PathBuf::from("/b"));
+        for event in [unmount, deleted] {
+            let got: Vec<(usize, PathBuf, bool)> = changes_for(&event, &roots)
+                .into_iter()
+                .map(|c| (c.root_index, c.path, c.rescan))
+                .collect();
+            assert_eq!(got, [(1, PathBuf::from("/b"), true)], "{event:?}");
+            assert_eq!(removed_root(&event, &roots), Some(1));
+        }
+        // A folder removed inside a root is an ordinary change.
+        let inside = notify::Event::new(EventKind::Remove(RemoveKind::Folder))
+            .add_path(PathBuf::from("/b/x"));
+        let got: Vec<bool> = changes_for(&inside, &roots)
+            .into_iter()
+            .map(|c| c.rescan)
+            .collect();
+        assert_eq!(got, [false]);
+        assert_eq!(removed_root(&inside, &roots), None);
+    }
+
+    /// Wait for a change of `want`, skipping others.
+    async fn wait_for(rx: &mut mpsc::UnboundedReceiver<LocalChange>, want: &Path) -> LocalChange {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let change = tokio::time::timeout_at(deadline, rx.recv())
+                .await
+                .unwrap_or_else(|_| panic!("no event for {}", want.display()))
+                .unwrap();
+            if change.path == want {
+                return change;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn removed_root_is_rescanned_and_watched_again_once_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("r");
+        std::fs::create_dir(&root).unwrap();
+        let (mut rx, mut handle) = start_local_watchers(&[(0, root.clone())], 100).unwrap();
+
+        std::fs::remove_dir(&root).unwrap();
+        assert!(wait_for(&mut rx, &root).await.rescan);
+
+        // Back as an empty folder (an unmounted mount point): not watched.
+        std::fs::create_dir(&root).unwrap();
+        handle.rewatch();
+        assert!(handle.unwatched.lock().unwrap().contains(&0));
+
+        // Back with content: watched again.
+        std::fs::write(root.join("a.txt"), b"a").unwrap();
+        handle.rewatch();
+        assert!(handle.unwatched.lock().unwrap().is_empty());
+        let b = root.join("b.txt");
+        std::fs::write(&b, b"b").unwrap();
+        assert!(!wait_for(&mut rx, &b).await.rescan);
     }
 
     #[tokio::test]

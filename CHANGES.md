@@ -19,6 +19,7 @@
 ### Fixed
 
 - While a sync root was suspended or its file system was not mounted, a change to a synced file on Box could delete that file or folder on Box, or create folders in the empty mount point. Changes reported by Box now get the same check as local changes: a suspended root ignores them, and a root whose folder is empty or missing is suspended.
+- When the file system of a sync folder was unmounted, or the folder deleted, while boxyncd ran, the root was suspended only at the next periodic full sync, and once the folder was back boxyncd saw no local changes in it until restarted. boxyncd now syncs that root at once, which suspends it, and watches the folder again after the next full sync that finds files in it.
 - When Box refused to delete a file or folder with a 409 answer, boxyncd treated it as deleted, dropped it from its records and downloaded it again on the next sync. The item now stays in the records and the log shows the message from Box.
 - A file matching `exclude` was still uploaded to Box when it was saved while boxyncd was running, and downloaded when it changed on Box. Such files now stay out of the sync in both cases.
 - A file saved in a folder that does not exist on Box yet failed with `Cannot resolve parent Box folder ID`. boxyncd now creates the folder on Box first.
