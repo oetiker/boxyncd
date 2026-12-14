@@ -33,6 +33,10 @@ fn generate_manifest(exe_path: &std::path::Path, config_path: Option<&std::path:
       <service_fmri value="svc:/milestone/network:default"/>
     </dependency>
 
+    <dependency name="filesystem-local" grouping="require_all" restart_on="none" type="service">
+      <service_fmri value="svc:/system/filesystem/local:default"/>
+    </dependency>
+
     <exec_method type="method" name="start"
       exec="{exec_start}"
       timeout_seconds="60">
@@ -149,4 +153,17 @@ pub fn log() -> Result<()> {
     let err = Command::new("tail").args(["-f", &log_path]).exec();
     // CommandExt::exec() only returns on error
     Err(err).context("failed to exec tail -f")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_waits_for_local_filesystems() {
+        // On an illumos host (2026-12-05) boxyncd started before /share was mounted and
+        // suspended its root; filesystem/local covers the ZFS mounts.
+        let m = generate_manifest(std::path::Path::new("/opt/boxyncd/bin/boxyncd"), None);
+        assert!(m.contains(r#"<service_fmri value="svc:/system/filesystem/local:default"/>"#));
+    }
 }

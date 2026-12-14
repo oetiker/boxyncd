@@ -126,16 +126,28 @@ async fn cleanup_stale_operations(pool: &sqlx::SqlitePool) -> Result<()> {
     Ok(())
 }
 
-/// Check whether a local change event is just an echo (e.g. from our own tree
-/// walk updating atime). Uses the inode change time (ctime) — it cannot be set
-/// by user-space, so if ctime predates the last sync the file is truly unchanged.
-///
-/// Returns `Some(relative_path)` if the change is real, `None` if it's an echo.
+/// How the daemon treats one local change event.
+#[derive(Debug, PartialEq, Eq)]
+enum LocalChangeKind {
+    /// Nothing to sync: an echo of our own work, or a control file that
+    /// never syncs (the alert file, the filter report).
+    Ignore,
+    /// The root's filter file changed: build a new report.
+    FilterFile,
+    /// A real change of this path, relative to the sync root.
+    Path(String),
+}
+
+/// Classify a local change event. The alert file and the filter report are
+/// ignored, the root's filter file is reported as such. Anything else is
+/// checked for being just an echo (for example from our own downloads).
+/// That check uses the inode change time (ctime): user space cannot set it,
+/// so if ctime predates the last sync the file is truly unchanged.
 async fn check_local_change(
     pool: &sqlx::SqlitePool,
     cfg: &config::Config,
     change: &sync::local_watcher::LocalChange,
-) -> Option<String> {
+) -> LocalChangeKind {
     use std::os::unix::fs::MetadataExt;
 
     let root = &cfg.sync[change.root_index];
@@ -145,14 +157,30 @@ async fn check_local_change(
     if let Some(resolved) = root.resolved_remote_trash_path()
         && change.path.starts_with(&resolved)
     {
-        return None;
+        return LocalChangeKind::Ignore;
     }
 
     let relative = match change.path.strip_prefix(base_path) {
-        Ok(r) if r.as_os_str().is_empty() => return None, // sync root dir itself
-        Ok(r) => r.to_string_lossy().into_owned(),
-        Err(_) => return Some(String::new()), // shouldn't happen, let caller handle
+        Ok(r) if r.as_os_str().is_empty() => return LocalChangeKind::Ignore, // sync root dir itself
+        Ok(_) => match crate::util::path::relative_path(
+            base_path,
+            &change.path,
+            cfg.general.legacy_filename_charset,
+        ) {
+            Ok(rel) => rel,
+            Err(_) => return LocalChangeKind::Path(String::new()),
+        },
+        Err(_) => return LocalChangeKind::Path(String::new()), // shouldn't happen, let caller handle
     };
+
+    if sync::reconciler::is_alert_path(&relative)
+        || root.report_rel().as_deref() == Some(relative.as_str())
+    {
+        return LocalChangeKind::Ignore;
+    }
+    if root.filter_rel().as_deref() == Some(relative.as_str()) {
+        return LocalChangeKind::FilterFile;
+    }
 
     let meta = tokio::fs::symlink_metadata(&change.path).await.ok();
     let db_entry = sync::state::get_by_path(pool, change.root_index as i64, &relative)
@@ -180,12 +208,41 @@ async fn check_local_change(
         _ => false,
     };
 
-    if is_echo { None } else { Some(relative) }
+    if is_echo {
+        LocalChangeKind::Ignore
+    } else {
+        LocalChangeKind::Path(relative)
+    }
 }
 
-/// Run trash cleanup for all sync roots that have a local trash bin configured.
-async fn trash_cleanup(pool: &sqlx::SqlitePool, cfg: &config::Config) {
+/// The roots with a filter file whose local folder exists. Roots with a
+/// missing folder are skipped: there is no filter file to read.
+fn filter_roots(cfg: &config::Config) -> Vec<usize> {
+    cfg.sync
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.filter_file.is_some() && r.local_path.is_dir())
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Mark the filter roots among `roots` as due now, so their filter file is looked at.
+fn mark_filter_roots(sched: &mut sync::FilterScheduler, cfg: &config::Config, roots: &[usize]) {
+    let now = std::time::Instant::now();
+    let at = now.checked_sub(sync::FILTER_QUIET).unwrap_or(now);
+    for root in filter_roots(cfg) {
+        if roots.contains(&root) {
+            sched.mark(root, at);
+        }
+    }
+}
+
+/// Run trash cleanup for the roots among `roots` that have a local trash bin configured.
+async fn trash_cleanup(pool: &sqlx::SqlitePool, cfg: &config::Config, roots: &[usize]) {
     for (index, root) in cfg.sync.iter().enumerate() {
+        if !roots.contains(&index) {
+            continue;
+        }
         if let Some(resolved) = root.resolved_remote_trash_path() {
             let days = root.remote_trash_retention_days();
             if let Err(e) = sync::trash::cleanup_trash(pool, index as i64, &resolved, days).await {
@@ -197,6 +254,61 @@ async fn trash_cleanup(pool: &sqlx::SqlitePool, cfg: &config::Config) {
             }
         }
     }
+}
+
+/// Targeted work waiting in the event loop.
+#[derive(Default)]
+struct Pending {
+    /// Per-file local changes, as (root, relative path).
+    local: std::collections::HashSet<(usize, String)>,
+    /// Keyed by (root_index, box_id) to deduplicate: Box fires many events
+    /// per action (thumbnail generation, indexing, etc.).
+    remote: std::collections::HashMap<(usize, String), sync::RemoteEvent>,
+    /// Roots whose watcher lost events; they get a full sync.
+    rescan: std::collections::BTreeSet<usize>,
+}
+
+impl Pending {
+    fn is_empty(&self) -> bool {
+        self.local.is_empty() && self.remote.is_empty() && self.rescan.is_empty()
+    }
+
+    /// A full sync of `roots` covers their pending targeted changes.
+    fn covered_by_full_sync(&mut self, roots: &[usize]) {
+        self.local.retain(|(r, _)| !roots.contains(r));
+        self.remote.retain(|(r, _), _| !roots.contains(r));
+        self.rescan.retain(|r| !roots.contains(r));
+    }
+}
+
+/// A full sync of `roots` with the work that goes with it: trash cleanup,
+/// a look at their filter files, and dropping the targeted work it covers.
+/// The periodic sync and the sync after lost watcher events both use it.
+async fn full_sync(
+    engine: &sync::SyncEngine,
+    pool: &sqlx::SqlitePool,
+    cfg: &config::Config,
+    roots: &[usize],
+    filter_sched: &mut sync::FilterScheduler,
+    suppressed_remote: &mut std::collections::HashSet<usize>,
+    pending: &mut Pending,
+) {
+    for root in roots {
+        suppressed_remote.remove(root);
+    }
+    match engine.run_full_sync_of(roots).await {
+        Ok(outcome) => {
+            if outcome.modified_remote {
+                suppressed_remote.extend(roots.iter().copied());
+            }
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "full sync failed");
+        }
+    }
+    trash_cleanup(pool, cfg, roots).await;
+    pending.covered_by_full_sync(roots);
+    mark_filter_roots(filter_sched, cfg, roots);
 }
 
 #[tokio::main]
@@ -252,11 +364,23 @@ async fn main() -> Result<()> {
                 cfg.clone(),
             ));
 
+            if let Err(e) = engine.prepare_filters().await {
+                tracing::error!(error = %e, "cannot prepare the filter files");
+            }
             tracing::info!("boxyncd daemon ready — running initial sync");
+            let all_roots: Vec<usize> = (0..cfg.sync.len()).collect();
             if let Err(e) = engine.run_full_sync().await {
                 tracing::error!(error = %e, "initial sync failed");
             }
-            trash_cleanup(&pool, &cfg).await;
+            trash_cleanup(&pool, &cfg, &all_roots).await;
+
+            // Filter files are processed in the background, one at a time
+            // per root, once they have been quiet for a while.
+            let mut filter_sched = sync::FilterScheduler::new();
+            mark_filter_roots(&mut filter_sched, &cfg, &all_roots);
+            let (filter_tx, mut filter_rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut filter_timer = tokio::time::interval(std::time::Duration::from_secs(1));
+            filter_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
             // Start local file watchers
             let roots: Vec<(usize, PathBuf)> = cfg
@@ -265,7 +389,7 @@ async fn main() -> Result<()> {
                 .enumerate()
                 .map(|(i, r)| (i, r.local_path.clone()))
                 .collect();
-            let (mut local_rx, _watcher_handle) =
+            let (mut local_rx, mut watcher) =
                 sync::local_watcher::start_local_watchers(&roots, cfg.general.local_debounce_ms)?;
 
             // Start remote event watcher (single global watcher for all roots)
@@ -288,12 +412,7 @@ async fn main() -> Result<()> {
             tracing::info!(interval_secs = interval, "entering sync loop");
 
             // Per-file pending sets for targeted incremental sync
-            let mut pending_local: std::collections::HashSet<(usize, String)> =
-                std::collections::HashSet::new();
-            // Keyed by (root_index, box_id) to deduplicate — Box fires many
-            // events per action (thumbnail generation, indexing, etc.).
-            let mut pending_remote: std::collections::HashMap<(usize, String), sync::RemoteEvent> =
-                std::collections::HashMap::new();
+            let mut pending = Pending::default();
 
             let mut sync_timer = tokio::time::interval(std::time::Duration::from_secs(interval));
             sync_timer.tick().await; // consume the initial instant tick
@@ -304,7 +423,7 @@ async fn main() -> Result<()> {
                 std::collections::HashSet::new();
 
             loop {
-                let has_pending = !pending_local.is_empty() || !pending_remote.is_empty();
+                let has_pending = !pending.is_empty();
                 tokio::select! {
                     _ = tokio::signal::ctrl_c() => {
                         tracing::info!("received SIGINT, shutting down");
@@ -320,18 +439,82 @@ async fn main() -> Result<()> {
 
                     // Local change detected — check if the file actually changed
                     Some(change) = local_rx.recv() => {
-                        if let Some(relative_path) = check_local_change(&pool, &cfg, &change).await {
-                            tracing::debug!(
-                                root_index = change.root_index,
-                                path = %relative_path,
-                                "local change detected"
-                            );
-                            pending_local.insert((change.root_index, relative_path));
-                        } else {
-                            tracing::debug!(
-                                path = %change.path.display(),
-                                "ignoring unchanged path"
-                            );
+                        if change.rescan {
+                            pending.rescan.insert(change.root_index);
+                            continue;
+                        }
+                        match check_local_change(&pool, &cfg, &change).await {
+                            LocalChangeKind::Path(relative_path) => {
+                                tracing::debug!(
+                                    root_index = change.root_index,
+                                    path = %relative_path,
+                                    "local change detected"
+                                );
+                                pending.local.insert((change.root_index, relative_path));
+                            }
+                            LocalChangeKind::FilterFile => {
+                                tracing::debug!(
+                                    root_index = change.root_index,
+                                    "filter file changed"
+                                );
+                                filter_sched.mark(change.root_index, std::time::Instant::now());
+                            }
+                            LocalChangeKind::Ignore => {
+                                tracing::debug!(
+                                    path = %change.path.display(),
+                                    "ignoring unchanged path"
+                                );
+                            }
+                        }
+                    }
+
+                    // Process the filter files that have been quiet long enough
+                    _ = filter_timer.tick() => {
+                        for root in filter_sched.due(std::time::Instant::now()) {
+                            if !cfg.sync[root].local_path.is_dir() {
+                                filter_sched.finished(root);
+                                continue;
+                            }
+                            let engine = engine.clone();
+                            let tx = filter_tx.clone();
+                            tokio::spawn(async move {
+                                let result = engine.process_filter_file(root as i64).await;
+                                let _ = tx.send((root, result));
+                            });
+                        }
+                    }
+
+                    // A filter file was processed; sync the root once its rules were confirmed
+                    Some((root, result)) = filter_rx.recv() => {
+                        filter_sched.finished(root);
+                        match result {
+                            Ok(outcome) if outcome.activated => {
+                                tracing::info!(root_index = root, "filter confirmed, syncing root");
+                                let result = engine.sync_one_root(root as i64).await;
+                                pending.covered_by_full_sync(&[root]);
+                                match result {
+                                    Ok(outcome) => {
+                                        if outcome.modified_remote {
+                                            suppressed_remote.insert(root);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        tracing::error!(
+                                            root_index = root,
+                                            error = %e,
+                                            "sync after filter confirmation failed"
+                                        );
+                                    }
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                tracing::error!(
+                                    root_index = root,
+                                    error = %e,
+                                    "cannot process the filter file"
+                                );
+                            }
                         }
                     }
 
@@ -351,7 +534,7 @@ async fn main() -> Result<()> {
                             for event in change.events {
                                 if let Some(ref box_id) = event.box_id {
                                     // Dedup: keep latest event per (root, box_id)
-                                    pending_remote.insert(
+                                    pending.remote.insert(
                                         (change.root_index, box_id.clone()),
                                         event,
                                     );
@@ -363,28 +546,41 @@ async fn main() -> Result<()> {
                     // Periodic full sync timer
                     _ = sync_timer.tick() => {
                         tracing::debug!("periodic full sync");
-                        suppressed_remote.clear();
-                        match engine.run_full_sync().await {
-                            Ok(outcome) => {
-                                if outcome.modified_remote {
-                                    for i in 0..cfg.sync.len() {
-                                        suppressed_remote.insert(i);
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                tracing::error!(error = %e, "periodic sync failed");
-                            }
-                        }
-                        trash_cleanup(&pool, &cfg).await;
-                        pending_local.clear();
-                        pending_remote.clear();
+                        full_sync(
+                            &engine,
+                            &pool,
+                            &cfg,
+                            &all_roots,
+                            &mut filter_sched,
+                            &mut suppressed_remote,
+                            &mut pending,
+                        )
+                        .await;
+                        watcher.rewatch();
                     }
 
                     // Short delay to batch incremental changes, then process per-file
                     _ = tokio::time::sleep(std::time::Duration::from_millis(500)),
                         if has_pending => {
-                        let mut local_items: Vec<(usize, String)> = pending_local.drain().collect();
+                        let rescan: Vec<usize> = pending.rescan.iter().copied().collect();
+                        if !rescan.is_empty() {
+                            tracing::info!(
+                                roots = ?rescan,
+                                "full sync after lost watcher events or a removed root folder"
+                            );
+                            full_sync(
+                                &engine,
+                                &pool,
+                                &cfg,
+                                &rescan,
+                                &mut filter_sched,
+                                &mut suppressed_remote,
+                                &mut pending,
+                            )
+                            .await;
+                            watcher.rewatch();
+                        }
+                        let mut local_items: Vec<(usize, String)> = pending.local.drain().collect();
                         // Sort by path depth so parent directories are processed
                         // before their children (avoids "parent not found" errors).
                         local_items.sort_by(|a, b| {
@@ -392,7 +588,7 @@ async fn main() -> Result<()> {
                             let b_depth = b.1.matches('/').count();
                             a_depth.cmp(&b_depth).then(a.1.cmp(&b.1))
                         });
-                        let remote_map = std::mem::take(&mut pending_remote);
+                        let remote_map = std::mem::take(&mut pending.remote);
 
                         for (root_index, relative_path) in local_items {
                             tracing::info!(
@@ -460,6 +656,17 @@ async fn main() -> Result<()> {
             let client = Arc::new(box_api::BoxClient::new(token_mgr));
             let engine = sync::SyncEngine::new(pool.clone(), client, cfg.clone());
 
+            engine.prepare_filters().await?;
+            for root in filter_roots(&cfg) {
+                if let Err(e) = engine.process_filter_file(root as i64).await {
+                    tracing::error!(
+                        root = %cfg.sync[root].local_path.display(),
+                        error = %e,
+                        "cannot process the filter file"
+                    );
+                }
+            }
+
             tracing::info!("running full sync");
             engine.run_full_sync().await?;
 
@@ -497,9 +704,10 @@ async fn print_status(pool: &sqlx::SqlitePool, cfg: &config::Config) -> Result<(
                 .map(|r| r.local_path.display().to_string())
                 .unwrap_or_else(|| format!("root #{}", s.sync_root_index));
             println!(
-                "   {path}\n      reason: {}\n      since:  {}\n      fix:    boxyncd resume   (or: boxyncd resume --from-box)",
+                "   {path}\n      reason: {}\n      since:  {}\n      fix:    {cli} resume   (or: {cli} resume --from-box)",
                 s.reason.as_deref().unwrap_or("(unknown)"),
                 s.suspended_at.as_deref().unwrap_or("(unknown)"),
+                cli = cfg.cli_prefix(),
             );
         }
         println!();
@@ -580,6 +788,12 @@ async fn print_status(pool: &sqlx::SqlitePool, cfg: &config::Config) -> Result<(
         } else {
             println!("  Last sync: never");
         }
+        if let Some(filter_rel) = root.filter_rel() {
+            println!(
+                "  {}",
+                filter_status_line(pool, root, i, &filter_rel).await?
+            );
+        }
     }
 
     // Show global stream position
@@ -613,6 +827,32 @@ async fn print_status(pool: &sqlx::SqlitePool, cfg: &config::Config) -> Result<(
     }
 
     Ok(())
+}
+
+/// The status line of a root with a filter file. Confirmed rules only count
+/// when they were stored for this local path and filter file.
+async fn filter_status_line(
+    pool: &sqlx::SqlitePool,
+    root: &config::SyncRoot,
+    root_index: usize,
+    filter_rel: &str,
+) -> Result<String> {
+    let confirmed = sync::state::get_filter_state(pool, root_index as i64)
+        .await?
+        .filter(|st| {
+            st.local_path == root.local_path.display().to_string() && st.filter_file == filter_rel
+        })
+        .and_then(|st| match (st.confirmed_key, st.confirmed_at) {
+            (Some(key), Some(at)) => Some((key, at)),
+            _ => None,
+        });
+    Ok(match confirmed {
+        Some((key, at)) => format!("filter: ACTIVE (key {key}, confirmed {at})"),
+        None => format!(
+            "filter: WAITING for confirmation in {}",
+            root.local_path.join(filter_rel).display()
+        ),
+    })
 }
 
 /// Run dry-run checks and print checklist-style output.
@@ -742,7 +982,10 @@ async fn run_dry_run(cfg: &config::Config) -> i32 {
 
         // Sync preview
         if is_suspended(i) {
-            println!("  Status:        SUSPENDED (vanished local folder) — run `boxyncd resume`");
+            println!(
+                "  Status:        SUSPENDED (vanished local folder) — run `{} resume`",
+                cfg.cli_prefix()
+            );
         } else if local_ok && folder_ok {
             let engine = sync::SyncEngine::new(
                 pool_for_engine.clone(),
@@ -862,7 +1105,8 @@ async fn run_resume(
                 had_refusal = true;
                 eprintln!(
                     "refused: {path} — {n} tracked file(s) still missing locally. \
-                     Restore the folder fully, or use `boxyncd resume --from-box`."
+                     Restore the folder fully, or use `{} resume --from-box`.",
+                    cfg.cli_prefix()
                 );
             }
             Ok(sync::ResumeReport::RefusedModified(files)) => {
@@ -897,5 +1141,74 @@ fn describe_action(action: &sync::reconciler::SyncAction) -> (&'static str, &str
         SyncAction::Conflict { relative_path, .. } => ("conflict", relative_path),
         SyncAction::RemoveDbEntry { .. } => ("cleanup", "(db entry)"),
         SyncAction::RecordSynced { relative_path } => ("record", relative_path),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn filter_file_event_is_classified() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut root: config::SyncRoot = toml::from_str(
+            "local_path='/s'\nbox_folder_id='1'\nfilter_file='sub/boxyncd-filter.txt'",
+        )
+        .unwrap();
+        root.local_path = dir.path().to_path_buf();
+        let mut cfg = config::auth_only_config();
+        cfg.sync.push(root);
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        // A file named like the filter file but outside its folder syncs.
+        std::fs::write(dir.path().join("notes.txt"), b"x").unwrap();
+        std::fs::write(dir.path().join("boxyncd-filter.txt"), b"x").unwrap();
+
+        let kind = async |rel: &str| {
+            let change = sync::local_watcher::LocalChange {
+                root_index: 0,
+                path: dir.path().join(rel),
+                rescan: false,
+            };
+            check_local_change(&pool, &cfg, &change).await
+        };
+        assert_eq!(
+            kind("sub/boxyncd-filter.txt").await,
+            LocalChangeKind::FilterFile
+        );
+        assert_eq!(
+            kind("sub/boxyncd-filter-report.txt").await,
+            LocalChangeKind::Ignore
+        );
+        assert_eq!(kind("00-BOXYNCD-ALERT.txt").await, LocalChangeKind::Ignore);
+        assert_eq!(
+            kind("deep/er/00-BOXYNCD-ALERT.txt").await,
+            LocalChangeKind::Ignore
+        );
+        assert_eq!(
+            kind("notes.txt").await,
+            LocalChangeKind::Path("notes.txt".into())
+        );
+        assert_eq!(
+            kind("boxyncd-filter.txt").await,
+            LocalChangeKind::Path("boxyncd-filter.txt".into())
+        );
+    }
+
+    #[test]
+    fn full_sync_covers_pending_work_of_its_roots() {
+        let mut p = super::Pending::default();
+        p.local.insert((0, "a.txt".into()));
+        p.local.insert((1, "b.txt".into()));
+        p.rescan.insert(0);
+        p.rescan.insert(1);
+        p.covered_by_full_sync(&[0]);
+        assert_eq!(
+            p.local.iter().cloned().collect::<Vec<_>>(),
+            [(1, "b.txt".to_string())]
+        );
+        assert_eq!(p.rescan.iter().copied().collect::<Vec<_>>(), [1]);
+        p.covered_by_full_sync(&[1]);
+        assert!(p.is_empty());
     }
 }

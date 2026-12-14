@@ -4,9 +4,31 @@
 
 ### New
 
+- A `[[sync]]` root can set `filter_file`, the name of a file in the shared folder where its users list what syncs with `INC` and `EXC` lines. boxyncd writes a report next to it that shows how much data the rules select, and the root syncs nothing until the key from the report is added to the file as a `CNF` line. A key from a report older than 7 days is refused.
+- `[[sync]]` roots take `include` patterns, default `["*"]`. A path syncs if it matches an `include` pattern and no `exclude` pattern.
+- `boxyncd status` shows `filter: ACTIVE (key …, confirmed …)` or `filter: WAITING for confirmation in <path>` for each root with a `filter_file`, and `boxyncd sync-now` processes the filter files first.
+- Local file names that are not valid UTF-8 (for example Latin-1 names on an old Samba share) now sync to Box under their UTF-8 form, and the local file keeps its name. Before, such a file never uploaded and the log repeated `Cannot open … No such file or directory` on every sync. The new `general.legacy_filename_charset` setting selects `latin1` (default), `iso-8859-15` or `windows-1252`.
+
 ### Changed
 
+- `exclude` patterns with a folder in front of `**`, such as `node_modules/**`, now match only at the top of the sync folder. Use `node_modules` or `**/node_modules/**` to match at any depth. `*` no longer matches across `/`, so `a*b` no longer excludes `a/x/b`.
+- When a folder is deleted on one side, boxyncd now deletes only the files it synced inside it and removes the folder only once it is empty. Files boxyncd does not sync (for example `exclude` matches) and files changed since the last sync stay, and the log shows `folder kept: it still holds files` (`folder kept on Box: it still holds files` on Box); a file changed locally in a folder deleted on Box is uploaded to Box again, into a new folder of the same name. Before, the whole folder was deleted with everything in it, locally and on Box.
+- A full sync no longer creates a folder on the other side when the folder holds only files boxyncd does not sync (for example `exclude` matches); before, it appeared there empty. A folder created while boxyncd runs still appears on the other side at once. A folder kept after a delete on the other side therefore stays on its own side.
+- `boxyncd service install` now makes the service wait for the sync folders to be mounted. The systemd unit gets a `RequiresMountsFor=` line for each `[[sync]]` `local_path`, and the SMF manifest on illumos depends on `svc:/system/filesystem/local:default`. Before, boxyncd could start ahead of the mount, find its folder empty and suspend the sync root; run `boxyncd service install` again to get the new dependency.
+
 ### Fixed
+
+- While a sync root was suspended or its file system was not mounted, a change to a synced file on Box could delete that file or folder on Box, or create folders in the empty mount point. Changes reported by Box now get the same check as local changes: a suspended root ignores them, and a root whose folder is empty or missing is suspended.
+- When the file system of a sync folder was unmounted, or the folder deleted, while boxyncd ran, the root was suspended only at the next periodic full sync, and once the folder was back boxyncd saw no local changes in it until restarted. boxyncd now syncs that root at once, which suspends it, and watches the folder again after the next full sync that finds files in it.
+- A file or folder deleted on this computer came back from Box on the next sync when Box had refused the delete with a 409 answer. boxyncd now keeps such an item in its records and the log shows the message from Box.
+- A file matching `exclude` was still uploaded to Box when it was saved while boxyncd was running, and downloaded when it changed on Box. Such files now stay out of the sync in both cases.
+- A file saved in a folder that does not exist on Box yet failed with `Cannot resolve parent Box folder ID`. boxyncd now creates the folder on Box first.
+- A `remote_trash_path` with more than one folder level, such as `.trash/sub`, was synced to Box. It is now excluded like a single-level trash folder.
+- `00-BOXYNCD-ALERT.txt`, `boxyncd status` and the log told users to run `boxyncd resume` even when the daemon runs with `-c <config>`, so the command looked at the wrong config. These hints now include the `-c` option the daemon was started with.
+- When the network was not up yet, the log showed `could not upload alert file to Box` and the alert never reached Box. boxyncd now tries again on each sync pass until the Box copy is in place.
+- A suspended sync root whose folder had vanished was re-created to hold `00-BOXYNCD-ALERT.txt`, and on a mount point whose file system was not mounted that new folder made the later mount fail. A root suspended because its folder is empty or missing now gets the alert on Box, in the log and in `boxyncd status` only. A local copy of the alert is written only into a folder that still holds files of its own.
+- Reading a file or listing a folder in a sync folder, for example when Samba served it to a client, made boxyncd log `targeted local sync` for paths nobody had changed and check each one against its records. Reads and folder listings are now ignored; a file opened for writing and closed unchanged still gets a quick check.
+- When many files changed at once and the system dropped change notifications, boxyncd missed those changes until the next periodic full sync. It now logs `local watcher lost events, running a full sync` and syncs the whole `[[sync]]` root at once.
 
 ## 0.8.0 - 2026-07-23
 

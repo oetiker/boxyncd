@@ -37,6 +37,20 @@ pub struct Config {
     pub auth: AuthConfig,
     #[serde(default)]
     pub sync: Vec<SyncRoot>,
+    /// Config file given with `-c`, if any (not read from the file).
+    #[serde(skip)]
+    pub config_path: Option<PathBuf>,
+}
+
+impl Config {
+    /// The `boxyncd` command line prefix a user must type to reach this
+    /// config: with `-c <path>` when the config is not at the default place.
+    pub fn cli_prefix(&self) -> String {
+        match &self.config_path {
+            Some(p) => format!("boxyncd -c {}", p.display()),
+            None => "boxyncd".to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -52,6 +66,9 @@ pub struct GeneralConfig {
     pub max_concurrent_transfers: usize,
     /// Custom path for the SQLite database file
     pub db_path: Option<PathBuf>,
+    /// Charset assumed for local file names that are not valid UTF-8
+    #[serde(default)]
+    pub legacy_filename_charset: crate::util::path::LegacyCharset,
 }
 
 impl Default for GeneralConfig {
@@ -62,6 +79,7 @@ impl Default for GeneralConfig {
             log_level: default_log_level(),
             max_concurrent_transfers: default_max_concurrent(),
             db_path: None,
+            legacy_filename_charset: Default::default(),
         }
     }
 }
@@ -116,9 +134,71 @@ pub struct SyncRoot {
     /// Days to keep trashed files before permanent deletion (default: 30).
     /// Only used when `remote_trash_path` is set.
     pub remote_trash_days: Option<u64>,
+    /// Patterns a path must match to be synced (default: everything).
+    #[serde(default = "default_include")]
+    pub include: Vec<String>,
+    /// Filter file below the sync root with further include/exclude rules.
+    pub filter_file: Option<PathBuf>,
+}
+
+fn default_include() -> Vec<String> {
+    vec!["*".to_string()]
 }
 
 impl SyncRoot {
+    /// Reject a `filter_file` that is empty, absolute, leaves the sync root or does not end in a file name.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(f) = &self.filter_file {
+            let bad = f.as_os_str().is_empty()
+                || f.is_absolute()
+                || f.components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir));
+            let no_file_name = !matches!(
+                f.components().next_back(),
+                Some(std::path::Component::Normal(_))
+            ) || f.to_string_lossy().ends_with('/');
+            if bad || no_file_name {
+                anyhow::bail!(
+                    "filter_file '{}' of sync root {} must be a relative path to a file inside the sync root",
+                    f.display(),
+                    self.local_path.display()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Filter file path relative to the sync root, with forward slashes.
+    pub fn filter_rel(&self) -> Option<String> {
+        self.filter_file.as_ref().map(|f| {
+            f.components()
+                .filter(|c| !matches!(c, std::path::Component::CurDir))
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+    }
+
+    /// Report file next to the filter file: `-report` goes before the last
+    /// extension of the file name.
+    pub fn report_rel(&self) -> Option<String> {
+        let f = self.filter_file.as_ref()?;
+        let stem = f.file_stem()?.to_string_lossy();
+        let name = match f.extension() {
+            Some(ext) => format!("{stem}-report.{}", ext.to_string_lossy()),
+            None => format!("{stem}-report"),
+        };
+        let dir = f.parent().map(Path::to_path_buf).unwrap_or_default();
+        Some(
+            dir.join(name)
+                .components()
+                .filter(|c| !matches!(c, std::path::Component::CurDir))
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/"),
+        )
+    }
+
     /// Resolve remote_trash_path: relative paths are resolved against local_path.
     pub fn resolved_remote_trash_path(&self) -> Option<PathBuf> {
         self.remote_trash_path.as_ref().map(|tp| {
@@ -138,8 +218,7 @@ impl SyncRoot {
             && let Ok(rel) = resolved.strip_prefix(&self.local_path)
         {
             let rel_str = rel.to_string_lossy();
-            excludes.push(rel_str.to_string());
-            excludes.push(format!("{rel_str}/**"));
+            excludes.push(format!("/{rel_str}"));
         }
         excludes
     }
@@ -162,6 +241,7 @@ pub fn auth_only_config() -> Config {
         general: GeneralConfig::default(),
         auth: AuthConfig::default(),
         sync: Vec::new(),
+        config_path: None,
     }
 }
 
@@ -202,7 +282,32 @@ fn offer_create_config(path: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// Local paths of the sync roots in the config file, for `service install`.
+/// Unlike `load_config` this needs no credentials and never prompts; a
+/// missing or unreadable file yields an error the caller can report.
+pub fn sync_root_paths(path: Option<&Path>) -> Result<Vec<PathBuf>> {
+    #[derive(Deserialize)]
+    struct Roots {
+        #[serde(default)]
+        sync: Vec<RootPath>,
+    }
+    #[derive(Deserialize)]
+    struct RootPath {
+        local_path: PathBuf,
+    }
+    let path = match path {
+        Some(p) => p.to_path_buf(),
+        None => default_config_path()?,
+    };
+    let content = std::fs::read_to_string(&path)
+        .with_context(|| format!("Failed to read config file: {}", path.display()))?;
+    let roots: Roots = toml::from_str(&content)
+        .with_context(|| format!("Failed to parse config file: {}", path.display()))?;
+    Ok(roots.sync.into_iter().map(|r| r.local_path).collect())
+}
+
 pub fn load_config(path: Option<&Path>) -> Result<Config> {
+    let explicit_path = path.map(Path::to_path_buf);
     let path = match path {
         Some(p) => p.to_path_buf(),
         None => default_config_path()?,
@@ -222,8 +327,9 @@ pub fn load_config(path: Option<&Path>) -> Result<Config> {
         }
     };
 
-    let config: Config = toml::from_str(&content)
+    let mut config: Config = toml::from_str(&content)
         .with_context(|| format!("Failed to parse config file: {}", path.display()))?;
+    config.config_path = explicit_path;
 
     // Only require credentials in the config when no built-in values are available
     if config.auth.client_id.is_empty() && !has_builtin_credentials() {
@@ -239,5 +345,75 @@ pub fn load_config(path: Option<&Path>) -> Result<Config> {
         );
     }
 
+    for root in &config.sync {
+        root.validate()?;
+    }
+
     Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn root(extra: &str) -> SyncRoot {
+        toml::from_str(&format!("local_path='/s'\nbox_folder_id='1'\n{extra}")).unwrap()
+    }
+
+    #[test]
+    fn include_defaults_to_everything() {
+        assert_eq!(root("").include, vec!["*".to_string()]);
+    }
+
+    #[test]
+    fn filter_file_must_stay_below_root() {
+        for bad in ["/etc/x", "../x", "a/../../x", "", ".", "./", "sub/"] {
+            let r = root(&format!("filter_file='{bad}'"));
+            assert!(r.validate().is_err(), "{bad}");
+        }
+        assert!(root("filter_file='sub/f.txt'").validate().is_ok());
+        assert!(root("").validate().is_ok());
+    }
+
+    #[test]
+    fn report_name_derivation() {
+        let mk = |f: &str| root(&format!("filter_file='{f}'")).report_rel();
+        assert_eq!(
+            mk("boxyncd-filter.txt").as_deref(),
+            Some("boxyncd-filter-report.txt")
+        );
+        assert_eq!(mk("sub/f.txt").as_deref(), Some("sub/f-report.txt"));
+        assert_eq!(mk("filter").as_deref(), Some("filter-report"));
+        assert_eq!(mk(".boxyncd").as_deref(), Some(".boxyncd-report"));
+        assert_eq!(root("").report_rel(), None);
+    }
+
+    #[test]
+    fn leading_dot_is_normalised() {
+        let r = root("filter_file='./f.txt'");
+        assert!(r.validate().is_ok());
+        assert_eq!(r.filter_rel().as_deref(), Some("f.txt"));
+        assert_eq!(r.report_rel().as_deref(), Some("f-report.txt"));
+        let r = root("filter_file='./sub/./f.txt'");
+        assert_eq!(r.filter_rel().as_deref(), Some("sub/f.txt"));
+        assert_eq!(r.report_rel().as_deref(), Some("sub/f-report.txt"));
+    }
+
+    #[test]
+    fn multi_level_trash_path_is_excluded_locally() {
+        use crate::util::glob::PatternSet;
+        let r = root("remote_trash_path='.trash/sub'");
+        let set = PatternSet::new(&r.local_excludes());
+        assert!(set.any_match(".trash/sub"));
+        assert!(set.any_match(".trash/sub/x/y.txt"));
+        assert!(!set.any_match(".trash/other"));
+    }
+
+    #[test]
+    fn cli_prefix_names_explicit_config() {
+        let mut cfg = auth_only_config();
+        assert_eq!(cfg.cli_prefix(), "boxyncd");
+        cfg.config_path = Some(PathBuf::from("/opt/boxyncd/config.toml"));
+        assert_eq!(cfg.cli_prefix(), "boxyncd -c /opt/boxyncd/config.toml");
+    }
 }

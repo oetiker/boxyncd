@@ -1,0 +1,651 @@
+//! One path filter for the full tree walks: include patterns, exclude
+//! patterns and the control files the daemon manages itself.
+
+use std::fmt::Write as _;
+use std::path::Path;
+
+use chrono::{DateTime, Duration, Utc};
+use sha2::{Digest, Sha256};
+
+use crate::config::SyncRoot;
+use crate::sync::reconciler::{LocalEntry, RemoteEntry, is_alert_path};
+use crate::util::glob::PatternSet;
+use crate::util::path::LegacyCharset;
+
+/// How long a report key stays valid for confirmation.
+pub const CONFIRMATION_MAX_AGE_DAYS: i64 = 7;
+
+/// One line of a filter file that selects paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rule {
+    Inc(String),
+    Exc(String),
+}
+
+/// The INC/EXC lines of a filter file, in file order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FilterRules {
+    pub rules: Vec<Rule>,
+}
+
+impl FilterRules {
+    /// Canonical text: `INC <v>` / `EXC <v>` lines in file order, joined by newline.
+    pub fn normalized(&self) -> String {
+        self.rules
+            .iter()
+            .map(|r| match r {
+                Rule::Inc(v) => format!("INC {v}"),
+                Rule::Exc(v) => format!("EXC {v}"),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Inverse of `normalized`; lines that are not INC/EXC are ignored.
+    pub fn from_normalized(s: &str) -> FilterRules {
+        let rules = s
+            .lines()
+            .filter_map(|l| {
+                if let Some(v) = l.strip_prefix("INC ") {
+                    Some(Rule::Inc(v.to_string()))
+                } else {
+                    l.strip_prefix("EXC ").map(|v| Rule::Exc(v.to_string()))
+                }
+            })
+            .collect();
+        FilterRules { rules }
+    }
+
+    fn patterns(&self, inc: bool) -> Vec<String> {
+        self.rules
+            .iter()
+            .filter_map(|r| match (r, inc) {
+                (Rule::Inc(v), true) | (Rule::Exc(v), false) => Some(v.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// A problem on one line of a filter file (1-based).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineError {
+    pub line: usize,
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedFilter {
+    pub rules: FilterRules,
+    /// The confirmation key, lower-cased.
+    pub cnf: Option<String>,
+    pub errors: Vec<LineError>,
+}
+
+/// Turn the bytes of a filter file into text: BOM stripped, UTF-8 kept,
+/// anything else read as `charset`; UTF-16 is refused.
+pub fn decode_filter_bytes(bytes: &[u8], charset: LegacyCharset) -> Result<String, LineError> {
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        return Err(LineError {
+            line: 1,
+            message: "file is UTF-16; save it as UTF-8".into(),
+        });
+    }
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(bytes);
+    Ok(match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => charset.decode(bytes),
+    })
+}
+
+pub fn parse_filter(text: &str) -> ParsedFilter {
+    let mut out = ParsedFilter {
+        rules: FilterRules::default(),
+        cnf: None,
+        errors: Vec::new(),
+    };
+    for (i, raw) in text.split('\n').enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut err = |message: String| {
+            out.errors.push(LineError {
+                line: i + 1,
+                message,
+            });
+        };
+        let (keyword, value) = match line.split_once(char::is_whitespace) {
+            Some((k, v)) => (k, v.trim()),
+            None => (line, ""),
+        };
+        let kw = keyword.to_ascii_uppercase();
+        if !matches!(kw.as_str(), "INC" | "EXC" | "CNF") {
+            err(format!("unknown line: {line}"));
+            continue;
+        }
+        if value.is_empty() {
+            err(format!("missing value: {line}"));
+            continue;
+        }
+        match kw.as_str() {
+            "INC" => out.rules.rules.push(Rule::Inc(value.replace('\\', "/"))),
+            "EXC" => out.rules.rules.push(Rule::Exc(value.replace('\\', "/"))),
+            _ if out.cnf.is_some() => err("more than one CNF line".into()),
+            _ => out.cnf = Some(value.to_lowercase()),
+        }
+    }
+    out
+}
+
+/// The confirmation key: first 8 hex digits of SHA-256 over the root's
+/// local path and the normalised rules.
+pub fn rules_key(local_path: &Path, rules: &FilterRules) -> String {
+    let mut h = Sha256::new();
+    h.update(local_path.display().to_string().as_bytes());
+    h.update(b"\n");
+    h.update(rules.normalized().as_bytes());
+    h.finalize()
+        .iter()
+        .take(4)
+        .fold(String::with_capacity(8), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
+}
+
+const HEADER: &str = "\
+# Which files of this shared folder are synced with Box.
+#
+# Lines starting with # are notes and are ignored. The lines that count are:
+#   INC <pattern>   sync only paths that match one of the INC lines
+#   EXC <pattern>   never sync paths that match an EXC line
+#   CNF <key>       confirms what the report shows (see below)
+#
+# Writing patterns:
+#   - A pattern with a / starts at the top of the shared folder:
+#       INC Projects/Alpha
+#   - A pattern without a / matches a name anywhere:
+#       EXC *.tmp
+#   - * and ? stay inside one folder or file name, ** spans folders:
+#       INC Projects/**/Drawings
+#   - A pattern that matches a folder covers everything inside it.
+#   - Without any INC line nothing is synced.
+#
+# How to activate your rules:
+#   1. Save this file. The file next to it with \"report\" in its name then
+#      lists what would be synced and how much that is.
+#   2. Check the report. If it looks right, copy the key from its bottom
+#      and add a line to this file:  CNF <key>
+#   3. Save again. From then on the rules are in effect. Any change to
+#      the INC or EXC lines needs a new key from a new report.
+#
+# Nothing is ever deleted because of this file. Paths that no longer match
+# are simply left alone on both sides.
+";
+
+pub fn template_text(local_path: &Path) -> String {
+    format!(
+        "# boxyncd sync filter for {}\n{HEADER}#\n# Example (remove the # to use it):\n# INC Projects/Alpha\n",
+        local_path.display()
+    )
+}
+
+/// The file text for rules that are already confirmed, with their CNF line.
+pub fn confirmed_file_text(local_path: &Path, rules: &FilterRules, key: &str) -> String {
+    let mut out = format!(
+        "# boxyncd sync filter for {}\n{HEADER}\n",
+        local_path.display()
+    );
+    for r in &rules.rules {
+        let (kw, v) = match r {
+            Rule::Inc(v) => ("INC", v),
+            Rule::Exc(v) => ("EXC", v),
+        };
+        let _ = writeln!(out, "{kw} {v}");
+    }
+    let _ = writeln!(out, "CNF {key}");
+    out
+}
+
+/// The key most recently written into a report.
+#[derive(Debug, Clone)]
+pub struct ReportedKey {
+    pub key: String,
+    pub written_at: DateTime<Utc>,
+    /// The CNF line the file held when that report was built.
+    pub source_cnf: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Activation {
+    Activate,
+    NotConfirmed,
+    Stale,
+    Errors,
+}
+
+pub fn decide_activation(
+    parsed: &ParsedFilter,
+    key: &str,
+    last: Option<&ReportedKey>,
+    now: DateTime<Utc>,
+) -> Activation {
+    if !parsed.errors.is_empty() {
+        return Activation::Errors;
+    }
+    if parsed.cnf.as_deref() != Some(key) {
+        return Activation::NotConfirmed;
+    }
+    let Some(last) = last.filter(|l| l.key == key) else {
+        return Activation::NotConfirmed;
+    };
+    if last.source_cnf.as_deref() == Some(key) {
+        return Activation::NotConfirmed;
+    }
+    if now - last.written_at > Duration::days(CONFIRMATION_MAX_AGE_DAYS) {
+        return Activation::Stale;
+    }
+    Activation::Activate
+}
+
+/// Which tree a filter is applied to; the sides differ in their excludes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Local,
+    Remote,
+}
+
+/// What the sync does with a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// Synced.
+    Sync,
+    /// A folder that is only walked because something below it may match.
+    PassThrough,
+    /// Ignored; folders are not entered.
+    Skip,
+}
+
+#[derive(Debug, Clone)]
+pub struct PathFilter {
+    /// A path must match at least one pattern of every layer.
+    include_layers: Vec<PatternSet>,
+    excludes: PatternSet,
+    /// Excludes from the confirmed filter file.
+    file_excludes: PatternSet,
+    /// Control files (filter file, its report) that never sync.
+    control_files: Vec<String>,
+}
+
+impl PathFilter {
+    pub fn new(root: &SyncRoot, side: Side) -> PathFilter {
+        let excludes = match side {
+            Side::Local => PatternSet::new(&root.local_excludes()),
+            Side::Remote => PatternSet::new(&root.exclude),
+        };
+        PathFilter {
+            include_layers: vec![PatternSet::new(&root.include)],
+            excludes,
+            file_excludes: PatternSet::new(&[]),
+            control_files: root
+                .filter_rel()
+                .into_iter()
+                .chain(root.report_rel())
+                .collect(),
+        }
+    }
+
+    /// Narrow this filter by confirmed filter-file rules: their INC set is
+    /// a further include layer, their EXC patterns further excludes.
+    pub fn with_rules(mut self, rules: &FilterRules) -> PathFilter {
+        self.include_layers
+            .push(PatternSet::new(&rules.patterns(true)));
+        self.file_excludes = PatternSet::new(&rules.patterns(false));
+        self
+    }
+
+    /// Whether `path` is a file boxyncd manages itself: the filter file,
+    /// its report or an alert file.
+    pub fn is_control_file(&self, path: &str) -> bool {
+        is_alert_path(path) || self.control_files.iter().any(|c| c == path)
+    }
+
+    /// Whether folder `dir` lies on the way to the filter file or its report.
+    pub fn leads_to_control_file(&self, dir: &str) -> bool {
+        let prefix = format!("{dir}/");
+        self.control_files.iter().any(|c| c.starts_with(&prefix))
+    }
+
+    pub fn verdict(&self, path: &str, is_dir: bool) -> Verdict {
+        if self.is_control_file(path)
+            || self.excludes.any_match(path)
+            || self.file_excludes.any_match(path)
+        {
+            return Verdict::Skip;
+        }
+        if self.include_layers.iter().all(|l| l.any_match(path)) {
+            return Verdict::Sync;
+        }
+        if is_dir
+            && self
+                .include_layers
+                .iter()
+                .all(|l| l.any_match(path) || l.any_could_match_below(path))
+        {
+            return Verdict::PassThrough;
+        }
+        Verdict::Skip
+    }
+
+    pub fn allows(&self, path: &str, is_dir: bool) -> bool {
+        self.verdict(path, is_dir) != Verdict::Skip
+    }
+
+    /// Drop pass-through folders that no synced entry of either tree lies
+    /// below. Looking at both trees keeps a folder that one side still needs
+    /// from turning into a delete on the other side.
+    pub fn prune_pass_through(&self, local: &mut Vec<LocalEntry>, remote: &mut Vec<RemoteEntry>) {
+        let mut needed: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let synced = local
+            .iter()
+            .map(|e| (e.relative_path.as_str(), e.is_dir))
+            .chain(remote.iter().map(|e| (e.relative_path.as_str(), e.is_dir)));
+        for (path, is_dir) in synced {
+            if self.verdict(path, is_dir) == Verdict::Sync {
+                let mut p = path;
+                while let Some((parent, _)) = p.rsplit_once('/') {
+                    needed.insert(parent.to_string());
+                    p = parent;
+                }
+            }
+        }
+        let keep = |path: &str, is_dir: bool| {
+            !is_dir || self.verdict(path, true) != Verdict::PassThrough || needed.contains(path)
+        };
+        local.retain(|e| keep(&e.relative_path, e.is_dir));
+        remote.retain(|e| keep(&e.relative_path, e.is_dir));
+    }
+
+    /// Folders worth probing remotely to find out whether an include
+    /// pattern can match anything; deduplicated and sorted.
+    pub fn probe_dirs(&self) -> Vec<String> {
+        let mut dirs: Vec<String> = self
+            .include_layers
+            .iter()
+            .flat_map(|l| l.probe_dirs())
+            .collect();
+        dirs.sort();
+        dirs.dedup();
+        dirs
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn root_with(include: &[&str], exclude: &[&str], filter_file: Option<&str>) -> SyncRoot {
+        let mut r: SyncRoot = toml::from_str("local_path='/s'\nbox_folder_id='1'").unwrap();
+        r.include = include.iter().map(|s| s.to_string()).collect();
+        r.exclude = exclude.iter().map(|s| s.to_string()).collect();
+        r.filter_file = filter_file.map(Into::into);
+        r
+    }
+
+    fn local(path: &str, is_dir: bool) -> LocalEntry {
+        LocalEntry {
+            relative_path: path.into(),
+            is_dir,
+            sha1: None,
+            size: 0,
+            modified_at: String::new(),
+        }
+    }
+
+    fn remote(path: &str, is_dir: bool) -> RemoteEntry {
+        RemoteEntry {
+            relative_path: path.into(),
+            is_dir,
+            box_id: "1".into(),
+            parent_id: "0".into(),
+            sha1: None,
+            etag: None,
+            size: 0,
+            modified_at: None,
+        }
+    }
+
+    fn lpaths(v: &[LocalEntry]) -> Vec<&str> {
+        v.iter().map(|e| e.relative_path.as_str()).collect()
+    }
+
+    fn rpaths(v: &[RemoteEntry]) -> Vec<&str> {
+        v.iter().map(|e| e.relative_path.as_str()).collect()
+    }
+
+    #[test]
+    fn include_then_exclude_and_container_folders() {
+        let root = root_with(
+            &["Projects/Alpha", "Projects/Beta/Drawings/**"],
+            &["*/old/**"],
+            Some("boxyncd-filter.txt"),
+        );
+        let f = PathFilter::new(&root, Side::Local);
+        assert_eq!(f.verdict("Projects", true), Verdict::PassThrough);
+        assert!(!f.allows("Projects/readme.txt", false));
+        assert!(f.allows("Projects/Alpha/a.pdf", false));
+        assert!(!f.allows("Projects/old/x.pdf", false)); // excluded wins
+        assert!(!f.allows("Other", true));
+        assert!(!f.allows("boxyncd-filter.txt", false));
+        assert!(!f.allows("boxyncd-filter-report.txt", false));
+        assert!(!f.allows("Projects/Alpha/00-BOXYNCD-ALERT.txt", false));
+    }
+
+    #[test]
+    fn folders_leading_to_control_files() {
+        let root = root_with(&["*"], &[], Some("share/sub/f.txt"));
+        let f = PathFilter::new(&root, Side::Local);
+        assert!(f.leads_to_control_file("share"));
+        assert!(f.leads_to_control_file("share/sub"));
+        assert!(!f.leads_to_control_file("sha"));
+        assert!(!f.leads_to_control_file("share/sub/f.txt"));
+        assert!(f.is_control_file("share/sub/f-report.txt"));
+        assert!(f.is_control_file("x/00-BOXYNCD-ALERT.txt"));
+        assert!(!f.is_control_file("share/sub/g.txt"));
+    }
+
+    #[test]
+    fn dotted_filter_file_is_still_a_control_file() {
+        let root = root_with(&["*"], &[], Some("./f.txt"));
+        let f = PathFilter::new(&root, Side::Local);
+        assert_eq!(f.verdict("f.txt", false), Verdict::Skip);
+        assert_eq!(f.verdict("f-report.txt", false), Verdict::Skip);
+    }
+
+    #[test]
+    fn pass_through_folders_without_matches_are_pruned() {
+        let f = PathFilter::new(&root_with(&["**/*.pdf"], &[], None), Side::Local);
+        let mut l = vec![
+            local("a", true),
+            local("a/b", true),
+            local("a/b/x.pdf", false),
+            local("c", true),
+            local("c/d", true),
+        ];
+        let mut r = vec![remote("e", true), remote("e/f", true)];
+        f.prune_pass_through(&mut l, &mut r);
+        assert_eq!(lpaths(&l), ["a", "a/b", "a/b/x.pdf"]);
+        assert!(r.is_empty());
+    }
+
+    #[test]
+    fn pass_through_folder_needed_by_other_side_is_kept() {
+        let f = PathFilter::new(&root_with(&["**/*.pdf"], &[], None), Side::Local);
+        let mut l = vec![local("a", true)];
+        let mut r = vec![remote("a", true), remote("a/x.pdf", false)];
+        f.prune_pass_through(&mut l, &mut r);
+        assert_eq!(lpaths(&l), ["a"]);
+        assert_eq!(rpaths(&r), ["a", "a/x.pdf"]);
+    }
+
+    #[test]
+    fn named_folder_syncs_even_when_empty() {
+        let f = PathFilter::new(&root_with(&["Projects/Alpha"], &[], None), Side::Local);
+        assert_eq!(f.verdict("Projects", true), Verdict::PassThrough);
+        assert_eq!(f.verdict("Projects/Alpha", true), Verdict::Sync);
+        let mut l = vec![local("Projects", true), local("Projects/Alpha", true)];
+        f.prune_pass_through(&mut l, &mut vec![]);
+        assert_eq!(lpaths(&l), ["Projects", "Projects/Alpha"]);
+    }
+
+    #[test]
+    fn default_include_makes_every_folder_sync() {
+        let root = root_with(&["*"], &[], None);
+        assert_eq!(
+            PathFilter::new(&root, Side::Local).verdict("x/y", true),
+            Verdict::Sync
+        );
+    }
+
+    #[test]
+    fn sides_use_their_own_excludes() {
+        let mut root = root_with(&["*"], &["tmp"], None);
+        root.remote_trash_path = Some(".trash".into());
+        assert!(!PathFilter::new(&root, Side::Local).allows(".trash/x", false));
+        assert!(PathFilter::new(&root, Side::Remote).allows(".trash/x", false));
+        assert!(!PathFilter::new(&root, Side::Remote).allows("tmp", true));
+    }
+
+    use chrono::TimeZone;
+
+    #[test]
+    fn parses_rules_comments_and_case() {
+        let p = parse_filter("# c\n\ninc Projects/Alpha\r\nEXC */old/**\nCnf 7F3A9C21\n");
+        assert!(p.errors.is_empty());
+        assert_eq!(p.rules.normalized(), "INC Projects/Alpha\nEXC */old/**");
+        assert_eq!(p.cnf.as_deref(), Some("7f3a9c21"));
+    }
+
+    #[test]
+    fn pattern_may_hold_spaces_and_backslashes() {
+        assert_eq!(
+            parse_filter("INC  My Docs\\Alpha ").rules.normalized(),
+            "INC My Docs/Alpha"
+        );
+    }
+
+    #[test]
+    fn bad_lines_are_reported_with_numbers() {
+        let p = parse_filter("INC a\nFOO b\nINC\nCNF 1\nCNF 2\n");
+        let lines: Vec<usize> = p.errors.iter().map(|e| e.line).collect();
+        assert_eq!(lines, vec![2, 3, 5]);
+    }
+
+    #[test]
+    fn decode_handles_bom_latin1_and_utf16() {
+        assert_eq!(
+            decode_filter_bytes(b"\xEF\xBB\xBFINC a", LegacyCharset::Latin1).unwrap(),
+            "INC a"
+        );
+        assert_eq!(
+            decode_filter_bytes(b"INC M\xfcller", LegacyCharset::Latin1).unwrap(),
+            "INC Müller"
+        );
+        assert!(
+            decode_filter_bytes(b"\xFF\xFEI\0", LegacyCharset::Latin1)
+                .unwrap_err()
+                .message
+                .contains("UTF-16")
+        );
+    }
+
+    #[test]
+    fn key_ignores_layout_and_depends_on_root() {
+        let a = parse_filter("INC x\n# note\nCNF 00000000\n").rules;
+        let b = parse_filter("\r\ninc   x  \r\n").rules;
+        let k = rules_key(Path::new("/s"), &a);
+        assert_eq!(k, rules_key(Path::new("/s"), &b));
+        assert_ne!(k, rules_key(Path::new("/t"), &a));
+        assert!(
+            k.len() == 8
+                && k.chars()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
+    }
+
+    #[test]
+    fn template_includes_nothing() {
+        let p = parse_filter(&template_text(Path::new("/s")));
+        assert!(p.errors.is_empty() && p.rules.rules.is_empty() && p.cnf.is_none());
+    }
+
+    #[test]
+    fn confirmed_text_round_trips() {
+        let r = parse_filter("INC a\nEXC b").rules;
+        let p = parse_filter(&confirmed_file_text(Path::new("/s"), &r, "0123abcd"));
+        assert!(p.errors.is_empty());
+        assert_eq!(p.rules.normalized(), r.normalized());
+        assert_eq!(p.cnf.as_deref(), Some("0123abcd"));
+        assert_eq!(FilterRules::from_normalized(&r.normalized()), r);
+    }
+
+    #[test]
+    fn activation_rules() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 14, 12, 0, 0).unwrap();
+        let rules = parse_filter("INC a").rules;
+        let k = rules_key(Path::new("/s"), &rules);
+        let with_cnf = |c: &str| {
+            let mut p = parse_filter(&format!("INC a\nCNF {c}"));
+            p.rules = rules.clone();
+            p
+        };
+        let last = |key: &str, age: Duration, src: Option<&str>| ReportedKey {
+            key: key.into(),
+            written_at: now - age,
+            source_cnf: src.map(Into::into),
+        };
+        let h = Duration::hours(1);
+        let p = with_cnf(&k);
+        assert_eq!(
+            decide_activation(&p, &k, Some(&last(&k, h, None)), now),
+            Activation::Activate
+        );
+        assert_eq!(
+            decide_activation(&p, &k, Some(&last(&k, h, Some(&k))), now),
+            Activation::NotConfirmed
+        );
+        assert_eq!(
+            decide_activation(&p, &k, Some(&last("other", h, None)), now),
+            Activation::NotConfirmed
+        );
+        assert_eq!(
+            decide_activation(&p, &k, None, now),
+            Activation::NotConfirmed
+        );
+        assert_eq!(
+            decide_activation(&p, &k, Some(&last(&k, Duration::days(8), None)), now),
+            Activation::Stale
+        );
+        assert_eq!(
+            decide_activation(&with_cnf("other"), &k, Some(&last(&k, h, None)), now),
+            Activation::NotConfirmed
+        );
+        let bad = parse_filter("FOO");
+        assert_eq!(
+            decide_activation(&bad, &k, Some(&last(&k, h, None)), now),
+            Activation::Errors
+        );
+    }
+
+    #[test]
+    fn file_rules_narrow_config_rules() {
+        let root = root_with(&["*"], &["*.tmp"], None);
+        let rules = parse_filter("INC Projects/Alpha\nEXC **/old/**").rules;
+        let f = PathFilter::new(&root, Side::Local).with_rules(&rules);
+        assert!(f.allows("Projects/Alpha/a.pdf", false));
+        assert!(!f.allows("Other/a.pdf", false));
+        assert!(!f.allows("Projects/Alpha/x.tmp", false));
+        assert!(!f.allows("Projects/Alpha/old/a.pdf", false));
+    }
+}

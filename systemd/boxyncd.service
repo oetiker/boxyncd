@@ -19,6 +19,9 @@
 Description=Bidirectional Box.com file sync daemon
 After=network-online.target
 Wants=network-online.target
+# Wait for the file system of each sync folder (boxyncd service install adds
+# one line per [[sync]] local_path):
+# RequiresMountsFor="/home/user/BoxSync"
 
 [Service]
 Type=simple

@@ -5,6 +5,7 @@ use sqlx::SqlitePool;
 
 use crate::box_api::BoxClient;
 use crate::util::hash;
+use crate::util::path::{self as sync_path, LegacyCharset};
 
 use super::state::{self, SyncEntry};
 
@@ -36,8 +37,9 @@ pub async fn download_and_record(
     relative_path: &str,
     base_path: &Path,
     root_index: i64,
+    charset: LegacyCharset,
 ) -> Result<()> {
-    let dest = base_path.join(relative_path);
+    let dest = sync_path::local_path(base_path, relative_path, charset);
 
     // Ensure parent directory exists
     if let Some(parent) = dest.parent() {

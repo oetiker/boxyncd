@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::state::SyncEntry;
 
@@ -39,7 +39,7 @@ pub fn evaluate_root_guard(db_count: u64, already_suspended: bool, has_content: 
 }
 
 /// True if the final path component is the alert breadcrumb file.
-fn is_alert_path(path: &str) -> bool {
+pub fn is_alert_path(path: &str) -> bool {
     path.rsplit('/').next() == Some(ALERT_FILENAME)
 }
 
@@ -151,6 +151,17 @@ pub fn reconcile(
     });
 
     let mut actions = Vec::new();
+    // Deletes run after everything else and deepest first, so a folder is
+    // only removed after the entries inside it.
+    let mut deletes: Vec<(&str, SyncAction)> = Vec::new();
+    // Re-uploads of files deleted on Box run after the deletes: when their
+    // folder was deleted on Box too, its delete drops the folder's DB entry
+    // first, so the upload creates the folder anew instead of targeting the
+    // deleted one. A new file in such a folder waits for the same reason.
+    let mut reuploads: Vec<SyncAction> = Vec::new();
+    // Paths deleted on Box (their DeleteLocal is queued). Parents sort
+    // before their children, so a folder is in here before its files.
+    let mut deleted_on_box: HashSet<&str> = HashSet::new();
 
     for path in sorted_paths {
         if is_alert_path(path) {
@@ -160,13 +171,109 @@ pub fn reconcile(
         let remote = remote_map.get(path).copied();
         let db = db_map.get(path).copied();
 
-        let action = reconcile_entry(path, local, remote, db);
-        if let Some(a) = action {
-            actions.push(a);
+        match reconcile_entry(path, local, remote, db) {
+            Some(a @ (SyncAction::DeleteLocal { .. } | SyncAction::DeleteRemote { .. })) => {
+                if matches!(a, SyncAction::DeleteLocal { .. }) {
+                    deleted_on_box.insert(path);
+                }
+                deletes.push((path, a));
+            }
+            Some(a @ SyncAction::Upload { .. })
+                if db.is_some() || in_folder_of(path, &deleted_on_box) =>
+            {
+                reuploads.push(a)
+            }
+            Some(a) => actions.push(a),
+            None => {}
         }
     }
 
+    // Stable sort: equal depths keep their path order.
+    deletes.sort_by_key(|(path, _)| std::cmp::Reverse(path.matches('/').count()));
+    actions.extend(deletes.into_iter().map(|(_, a)| a));
+    actions.extend(reuploads);
     actions
+}
+
+/// Whether an ancestor folder of `path` is in `folders`.
+fn in_folder_of(path: &str, folders: &HashSet<&str>) -> bool {
+    path.match_indices('/')
+        .any(|(i, _)| folders.contains(&path[..i]))
+}
+
+/// Drop folders that exist on one side only, are not tracked, and hold only
+/// files boxyncd does not sync. `local_unsynced` and `remote_unsynced` name
+/// the folders in which the tree walk skipped something (an `exclude` match,
+/// a symlink, a Box web link).
+///
+/// Such a folder is one boxyncd kept after it was deleted on the other side,
+/// or one that never held anything to sync: creating it on the other side
+/// would only make an empty folder there. A folder that is empty on its side
+/// is still created, as is one that holds anything boxyncd syncs.
+pub fn prune_unsynced_only_dirs(
+    local: &mut Vec<LocalEntry>,
+    remote: &mut Vec<RemoteEntry>,
+    db: &[SyncEntry],
+    local_unsynced: &HashSet<String>,
+    remote_unsynced: &HashSet<String>,
+) {
+    let db_paths: HashSet<&str> = db.iter().map(|e| e.relative_path.as_str()).collect();
+    let local_items: Vec<(&str, bool)> = local
+        .iter()
+        .map(|e| (e.relative_path.as_str(), e.is_dir))
+        .collect();
+    let remote_items: Vec<(&str, bool)> = remote
+        .iter()
+        .map(|e| (e.relative_path.as_str(), e.is_dir))
+        .collect();
+    let local_paths: HashSet<&str> = local_items.iter().map(|(p, _)| *p).collect();
+    let remote_paths: HashSet<&str> = remote_items.iter().map(|(p, _)| *p).collect();
+    let drop_local = unsynced_only_dirs(&local_items, &remote_paths, &db_paths, local_unsynced);
+    let drop_remote = unsynced_only_dirs(&remote_items, &local_paths, &db_paths, remote_unsynced);
+    for path in drop_local.iter().chain(&drop_remote) {
+        tracing::debug!(path = %path, "folder not synced: it holds only files boxyncd does not sync");
+    }
+    local.retain(|e| !drop_local.contains(&e.relative_path));
+    remote.retain(|e| !drop_remote.contains(&e.relative_path));
+}
+
+/// The one-sided, untracked folders of `items` whose subtree holds nothing
+/// but folders and something the walk skipped.
+fn unsynced_only_dirs(
+    items: &[(&str, bool)],
+    other_side: &HashSet<&str>,
+    db: &HashSet<&str>,
+    unsynced: &HashSet<String>,
+) -> HashSet<String> {
+    let mut children: HashMap<&str, Vec<(&str, bool)>> = HashMap::new();
+    for &(path, is_dir) in items {
+        if let Some((parent, _)) = path.rsplit_once('/') {
+            children.entry(parent).or_default().push((path, is_dir));
+        }
+    }
+    let mut dirs: Vec<&str> = items
+        .iter()
+        .filter(|(_, is_dir)| *is_dir)
+        .map(|(p, _)| *p)
+        .collect();
+    // Deepest first, so a folder sees the verdict on its subfolders.
+    dirs.sort_by_key(|p| std::cmp::Reverse(p.matches('/').count()));
+
+    let mut dropped: HashSet<String> = HashSet::new();
+    for dir in dirs {
+        if other_side.contains(dir) || db.contains(dir) {
+            continue;
+        }
+        let kids = children.get(dir).map(Vec::as_slice).unwrap_or_default();
+        let keeps_something = kids
+            .iter()
+            .any(|(p, is_dir)| !is_dir || !dropped.contains(*p));
+        if keeps_something || (kids.is_empty() && !unsynced.contains(dir)) {
+            continue;
+        }
+        dropped.insert(dir.to_string());
+    }
+    dropped
 }
 
 /// Reconcile a single path across local, remote, and DB.
@@ -259,10 +366,12 @@ pub fn reconcile_entry(
         (Some(l), None, Some(d)) => {
             // Deleted remotely, still local.
             if !l.is_dir && l.sha1.as_deref() != d.local_sha1.as_deref() {
-                // Local was modified — local wins, re-upload.
+                // Local was modified — local wins, re-upload. The parent is
+                // resolved when the upload runs: the Box folder recorded in
+                // the DB may have been deleted along with the file.
                 Some(SyncAction::Upload {
                     relative_path: path.to_string(),
-                    parent_id: d.box_parent_id.clone().unwrap_or_default(),
+                    parent_id: String::new(),
                 })
             } else {
                 // Local unchanged — propagate the delete.
@@ -559,6 +668,218 @@ mod tests {
             evaluate_root_guard(10, true, true),
             RootGuard::Suspend(_)
         ));
+    }
+
+    #[test]
+    fn deletes_come_after_other_actions_and_deepest_first() {
+        fn remote_dir(path: &str, box_id: &str) -> RemoteEntry {
+            RemoteEntry {
+                is_dir: true,
+                sha1: None,
+                ..remote_file(path, "", box_id)
+            }
+        }
+        fn db_dir(path: &str, box_id: &str) -> SyncEntry {
+            SyncEntry {
+                entry_type: "folder".to_string(),
+                local_sha1: None,
+                remote_sha1: None,
+                ..db_entry(path, "", "", box_id)
+            }
+        }
+        // DB tracks d, d/e, d/e/b.txt, d/a.txt, all on Box; local has none
+        // of them; plus a new local file n.txt.
+        let remote = vec![
+            remote_dir("d", "d"),
+            remote_dir("d/e", "e"),
+            remote_file("d/e/b.txt", "bbb", "b"),
+            remote_file("d/a.txt", "aaa", "a"),
+        ];
+        let db = vec![
+            db_dir("d", "d"),
+            db_dir("d/e", "e"),
+            db_entry("d/e/b.txt", "bbb", "bbb", "b"),
+            db_entry("d/a.txt", "aaa", "aaa", "a"),
+        ];
+        let actions = reconcile(&[local_file("n.txt", "1")], &remote, &db);
+        let pos = |id: &str| {
+            actions
+                .iter()
+                .position(|a| matches!(a, SyncAction::DeleteRemote { box_id, .. } if box_id == id))
+                .unwrap()
+        };
+        assert!(
+            matches!(actions[0], SyncAction::Upload { .. }),
+            "{actions:?}"
+        );
+        assert!(pos("b") < pos("e") && pos("e") < pos("d") && pos("a") < pos("d"));
+    }
+
+    #[test]
+    fn changed_file_in_folder_deleted_on_box_uploads_after_the_folder_delete() {
+        // Box deleted folder d; locally d/t.txt changed since the last sync.
+        let local = vec![local_dir("d"), local_file("d/t.txt", "new")];
+        let db = vec![
+            SyncEntry {
+                entry_type: "folder".to_string(),
+                local_sha1: None,
+                remote_sha1: None,
+                ..db_entry("d", "", "", "fd")
+            },
+            SyncEntry {
+                box_parent_id: Some("fd".to_string()),
+                ..db_entry("d/t.txt", "old", "old", "ft")
+            },
+        ];
+        let actions = reconcile(&local, &[], &db);
+        // The folder delete runs first and drops the entry of the deleted
+        // folder; the upload then resolves its parent anew instead of using
+        // the deleted Box folder "fd".
+        assert_eq!(
+            actions,
+            [
+                SyncAction::DeleteLocal {
+                    relative_path: "d".into()
+                },
+                SyncAction::Upload {
+                    relative_path: "d/t.txt".into(),
+                    parent_id: String::new()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn new_file_in_folder_deleted_on_box_uploads_after_the_folder_delete() {
+        // Box deleted folder d; locally d/t.txt changed and d/n.txt is new.
+        let local = vec![
+            local_dir("d"),
+            local_file("d/n.txt", "n"),
+            local_file("d/t.txt", "new"),
+        ];
+        let db = vec![
+            SyncEntry {
+                entry_type: "folder".to_string(),
+                local_sha1: None,
+                remote_sha1: None,
+                ..db_entry("d", "", "", "fd")
+            },
+            SyncEntry {
+                box_parent_id: Some("fd".to_string()),
+                ..db_entry("d/t.txt", "old", "old", "ft")
+            },
+        ];
+        let actions = reconcile(&local, &[], &db);
+        assert_eq!(
+            actions,
+            [
+                SyncAction::DeleteLocal {
+                    relative_path: "d".into()
+                },
+                SyncAction::Upload {
+                    relative_path: "d/n.txt".into(),
+                    parent_id: String::new()
+                },
+                SyncAction::Upload {
+                    relative_path: "d/t.txt".into(),
+                    parent_id: String::new()
+                },
+            ]
+        );
+    }
+
+    fn local_dir(path: &str) -> LocalEntry {
+        LocalEntry {
+            is_dir: true,
+            sha1: None,
+            ..local_file(path, "")
+        }
+    }
+
+    fn unsynced(paths: &[&str]) -> HashSet<String> {
+        paths.iter().map(|p| p.to_string()).collect()
+    }
+
+    fn local_paths(v: &[LocalEntry]) -> Vec<&str> {
+        v.iter().map(|e| e.relative_path.as_str()).collect()
+    }
+
+    #[test]
+    fn untracked_local_folder_with_only_unsynced_files_is_dropped() {
+        // "k" and "k/sub" were kept after a delete on Box: they hold only
+        // files boxyncd does not sync and are no longer tracked.
+        let mut local = vec![local_dir("k"), local_dir("k/sub"), local_dir("new")];
+        let mut remote = vec![];
+        prune_unsynced_only_dirs(
+            &mut local,
+            &mut remote,
+            &[],
+            &unsynced(&["k/sub"]),
+            &HashSet::new(),
+        );
+        // An empty new folder still goes to Box.
+        assert_eq!(local_paths(&local), ["new"]);
+        assert_eq!(
+            reconcile(&local, &remote, &[]),
+            [SyncAction::CreateRemoteDir {
+                relative_path: "new".into(),
+                parent_id: String::new()
+            }]
+        );
+    }
+
+    #[test]
+    fn folder_with_synced_content_or_known_folder_stays() {
+        let mut local = vec![
+            local_dir("a"),
+            local_file("a/f.txt", "1"),
+            local_dir("b"),
+            local_dir("c"),
+        ];
+        let mut remote = vec![RemoteEntry {
+            is_dir: true,
+            sha1: None,
+            ..remote_file("c", "", "c")
+        }];
+        let db = vec![SyncEntry {
+            entry_type: "folder".to_string(),
+            ..db_entry("b", "", "", "b")
+        }];
+        prune_unsynced_only_dirs(
+            &mut local,
+            &mut remote,
+            &db,
+            &unsynced(&["a", "b", "c"]),
+            &HashSet::new(),
+        );
+        assert_eq!(local_paths(&local), ["a", "a/f.txt", "b", "c"]);
+        assert_eq!(remote.len(), 1);
+    }
+
+    #[test]
+    fn untracked_remote_folder_with_only_unsynced_files_is_dropped() {
+        let mut local = vec![];
+        let mut remote = vec![
+            RemoteEntry {
+                is_dir: true,
+                sha1: None,
+                ..remote_file("k", "", "k")
+            },
+            RemoteEntry {
+                is_dir: true,
+                sha1: None,
+                ..remote_file("e", "", "e")
+            },
+        ];
+        prune_unsynced_only_dirs(
+            &mut local,
+            &mut remote,
+            &[],
+            &HashSet::new(),
+            &unsynced(&["k"]),
+        );
+        let left: Vec<&str> = remote.iter().map(|e| e.relative_path.as_str()).collect();
+        assert_eq!(left, ["e"]);
     }
 
     #[test]

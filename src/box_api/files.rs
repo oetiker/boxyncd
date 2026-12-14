@@ -75,6 +75,23 @@ impl BoxClient {
                 .await;
         }
 
+        let file_bytes = tokio::fs::read(local_path)
+            .await
+            .with_context(|| format!("Failed to read {}", local_path.display()))?;
+
+        self.upload_bytes(file_bytes, parent_id, remote_name, content_modified_at)
+            .await
+    }
+
+    /// Upload an in-memory file (below the chunked-upload threshold) as a new
+    /// file in `parent_id`.
+    pub async fn upload_bytes(
+        &self,
+        file_bytes: Vec<u8>,
+        parent_id: &str,
+        remote_name: &str,
+        content_modified_at: Option<&str>,
+    ) -> Result<BoxFile> {
         let attrs = UploadAttributes {
             name: remote_name.to_string(),
             parent: ParentRef {
@@ -83,10 +100,6 @@ impl BoxClient {
             content_modified_at: content_modified_at.map(String::from),
         };
         let attrs_json = serde_json::to_string(&attrs)?;
-
-        let file_bytes = tokio::fs::read(local_path)
-            .await
-            .with_context(|| format!("Failed to read {}", local_path.display()))?;
 
         let form = reqwest::multipart::Form::new()
             .text("attributes", attrs_json)
@@ -235,11 +248,17 @@ impl BoxClient {
             .await
             .with_context(|| format!("Failed to delete file {file_id}"))?;
 
-        if resp.status() == reqwest::StatusCode::PRECONDITION_FAILED {
-            anyhow::bail!("File {file_id} was modified remotely (etag mismatch)");
-        }
-
-        Ok(())
+        let status = resp.status();
+        let body = if status.is_success() {
+            String::new()
+        } else {
+            resp.text().await.unwrap_or_default()
+        };
+        super::client::delete_outcome(
+            status,
+            &body,
+            &format!("File {file_id} was modified remotely (etag mismatch)"),
+        )
     }
 
     // --- Chunked upload ---

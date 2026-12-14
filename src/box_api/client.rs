@@ -174,3 +174,52 @@ fn jitter() -> Duration {
     let ms: u64 = rand::random::<u64>() % 1000;
     Duration::from_millis(ms)
 }
+
+/// Judge the answer to a DELETE. `send` hands 409 and 412 back as normal
+/// answers; both mean the item was not deleted.
+pub(crate) fn delete_outcome(status: StatusCode, body: &str, modified_msg: &str) -> Result<()> {
+    match status {
+        StatusCode::PRECONDITION_FAILED => anyhow::bail!("{modified_msg}"),
+        StatusCode::CONFLICT => match serde_json::from_str::<BoxApiError>(body) {
+            Ok(err) => anyhow::bail!("{err}"),
+            Err(_) => anyhow::bail!("Box API error (409): {body}"),
+        },
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delete_409_is_a_failure_carrying_the_box_message() {
+        let body = r#"{"type":"error","status":409,"code":"folder_not_empty","message":"Folder not empty","request_id":"r"}"#;
+        let err = delete_outcome(StatusCode::CONFLICT, body, "x").unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("Folder not empty"), "{text}");
+        assert!(text.contains("folder_not_empty"), "{text}");
+    }
+
+    #[test]
+    fn delete_409_without_json_body_is_still_a_failure() {
+        let err = delete_outcome(StatusCode::CONFLICT, "busy", "x").unwrap_err();
+        assert!(format!("{err:#}").contains("409"));
+    }
+
+    #[test]
+    fn delete_412_is_an_etag_mismatch() {
+        let err = delete_outcome(
+            StatusCode::PRECONDITION_FAILED,
+            "",
+            "File 1 was modified (etag mismatch)",
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("etag mismatch"));
+    }
+
+    #[test]
+    fn delete_success_is_ok() {
+        assert!(delete_outcome(StatusCode::NO_CONTENT, "", "x").is_ok());
+    }
+}
