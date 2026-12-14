@@ -39,7 +39,7 @@ pub fn evaluate_root_guard(db_count: u64, already_suspended: bool, has_content: 
 }
 
 /// True if the final path component is the alert breadcrumb file.
-fn is_alert_path(path: &str) -> bool {
+pub fn is_alert_path(path: &str) -> bool {
     path.rsplit('/').next() == Some(ALERT_FILENAME)
 }
 

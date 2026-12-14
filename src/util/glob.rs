@@ -6,9 +6,6 @@
 //! behaves as `**/<pattern>`. A path matches when the pattern matches the
 //! path itself or any of its parent folders.
 
-// The look-ahead API is consumed by later tasks of the filter-file feature.
-#![allow(dead_code)]
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Seg {
     DoubleStar,
@@ -68,6 +65,8 @@ impl Pattern {
 
     /// Leading wildcard-free segments minus the last one, joined with `/`;
     /// empty if fewer than two such segments exist.
+    // Used by a later task of the filter-file feature.
+    #[allow(dead_code)]
     pub fn probe_dir(&self) -> String {
         let literal: Vec<&str> = self
             .segs
@@ -146,6 +145,8 @@ impl PatternSet {
         }
     }
 
+    // Used by a later task of the filter-file feature.
+    #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.patterns.is_empty()
     }
@@ -158,6 +159,8 @@ impl PatternSet {
         self.patterns.iter().any(|p| p.could_match_below(dir))
     }
 
+    // Used by a later task of the filter-file feature.
+    #[allow(dead_code)]
     pub fn probe_dirs(&self) -> Vec<String> {
         self.patterns.iter().map(|p| p.probe_dir()).collect()
     }
