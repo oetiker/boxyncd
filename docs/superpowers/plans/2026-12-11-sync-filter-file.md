@@ -129,9 +129,11 @@ fn probe_dir_table() {
   - `SyncRoot.include: Vec<String>` (serde default `vec!["*".into()]`), `SyncRoot.filter_file: Option<PathBuf>`.
   - `SyncRoot::validate(&self) -> anyhow::Result<()>` (called for every root in `load_config`): `filter_file` must be relative, non-empty, without `..` components.
   - `SyncRoot::filter_rel(&self) -> Option<String>` and `SyncRoot::report_rel(&self) -> Option<String>` (forward slashes; report name adds `-report` before the last extension of the file name).
-  - `pub enum Side { Local, Remote }`; `pub struct PathFilter`; `PathFilter::new(root: &SyncRoot, side: Side) -> PathFilter`; `PathFilter::with_rules(self, rules: &FilterRules) -> PathFilter` (added in Task 5); `PathFilter::allows(&self, path: &str, is_dir: bool) -> bool`; `PathFilter::probe_dirs(&self) -> Vec<String>`.
+  - `pub enum Side { Local, Remote }`; `#[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum Verdict { Sync, PassThrough, Skip }`; `pub struct PathFilter`; `PathFilter::new(root: &SyncRoot, side: Side) -> PathFilter`; `PathFilter::with_rules(self, rules: &FilterRules) -> PathFilter` (added in Task 5); `PathFilter::verdict(&self, path: &str, is_dir: bool) -> Verdict`; `PathFilter::allows(&self, path: &str, is_dir: bool) -> bool` (= `verdict != Skip`); `PathFilter::prune_pass_through(&self, local: &mut Vec<LocalEntry>, remote: &mut Vec<RemoteEntry>)`; `PathFilter::probe_dirs(&self) -> Vec<String>`.
 
-`allows`: false for control files (`reconciler::is_alert_path`, exact `filter_rel`, exact `report_rel`); false if any exclude pattern matches; for a file, true if every include layer (config `include`, and later the file's `INC` set) `any_match`; for a folder, true if every include layer `any_match` or `any_could_match_below` (a folder that only holds included paths is synced as a folder). `Side::Local` uses `root.local_excludes()`, `Side::Remote` uses `root.exclude`. `probe_dirs` = union of the include layers' `probe_dirs`, deduplicated, sorted.
+`verdict`: `Skip` for control files (`reconciler::is_alert_path`, exact `filter_rel`, exact `report_rel`) and for anything an exclude pattern matches. A file is `Sync` if every include layer (config `include`, and later the file's `INC` set) `any_match`, else `Skip`. A folder is `Sync` if every include layer `any_match` (named folders sync even when empty); else `PassThrough` if every layer `any_match` or `any_could_match_below` (the folder only leads to possible matches); else `Skip`. With the default `include = ["*"]` and no filter file every folder is `Sync`, so today's behaviour is unchanged. `Side::Local` uses `root.local_excludes()`, `Side::Remote` uses `root.exclude`. `probe_dirs` = union of the include layers' `probe_dirs`, deduplicated, sorted.
+
+`prune_pass_through` runs after both walks, before `reconcile`: a `PassThrough` folder stays in a tree only if some `Sync` entry of **either** tree lies below it. Looking at both trees keeps a folder that one side still needs from turning into a delete on the other side. A pass-through folder whose last synced file is gone drops out of both trees; its DB entry then gets `RemoveDbEntry` and the folder stays on both sides (nothing is deleted).
 
 - [ ] **Step 1: Write failing tests**
 
@@ -162,7 +164,7 @@ fn report_name_derivation() {
 fn include_then_exclude_and_container_folders() {
     let root = root_with(&["Projects/Alpha", "Projects/Beta/Drawings/**"], &["*/old/**"], Some("boxyncd-filter.txt"));
     let f = PathFilter::new(&root, Side::Local);
-    assert!(f.allows("Projects", true));              // container
+    assert_eq!(f.verdict("Projects", true), Verdict::PassThrough);
     assert!(!f.allows("Projects/readme.txt", false));
     assert!(f.allows("Projects/Alpha/a.pdf", false));
     assert!(!f.allows("Projects/old/x.pdf", false));   // excluded wins
@@ -172,10 +174,38 @@ fn include_then_exclude_and_container_folders() {
     assert!(!f.allows("Projects/Alpha/00-BOXYNCD-ALERT.txt", false));
 }
 ```
+```rust
+#[test]
+fn pass_through_folders_without_matches_are_pruned() {
+    // include ["**/*.pdf"]; local: a, a/b, a/b/x.pdf, c, c/d, c/d/notes.txt; remote: e, e/f (empty)
+    f.prune_pass_through(&mut local, &mut remote);
+    assert_eq!(paths(&local), ["a", "a/b", "a/b/x.pdf"]);
+    assert!(remote.is_empty());
+}
+#[test]
+fn pass_through_folder_needed_by_other_side_is_kept() {
+    // include ["**/*.pdf"]; local: a (empty folder); remote: a, a/x.pdf
+    f.prune_pass_through(&mut local, &mut remote);
+    assert_eq!(paths(&local), ["a"]);
+    assert_eq!(paths(&remote), ["a", "a/x.pdf"]);
+}
+#[test]
+fn named_folder_syncs_even_when_empty() {
+    // include ["Projects/Alpha"]; local: Projects, Projects/Alpha (empty)
+    assert_eq!(f.verdict("Projects", true), Verdict::PassThrough);
+    assert_eq!(f.verdict("Projects/Alpha", true), Verdict::Sync);
+    f.prune_pass_through(&mut local, &mut vec![]);
+    assert_eq!(paths(&local), ["Projects", "Projects/Alpha"]);
+}
+#[test]
+fn default_include_makes_every_folder_sync() {
+    assert_eq!(PathFilter::new(&default_root(), Side::Local).verdict("x/y", true), Verdict::Sync);
+}
+```
 plus `walk_skips_paths_outside_include` in `guard_tests`: root with `include = ["keep/**"]`, files `keep/a.txt`, `drop/b.txt`, `top.txt`; `engine.walk_local_tree(base, &PathFilter::new(..), &HashMap::new(), true)` returns exactly `keep` (dir) and `keep/a.txt`.
 
 - [ ] **Step 2: Run** `cargo test` — Expected: compile errors for the new fields and types.
-- [ ] **Step 3: Implement.** Walks take `&PathFilter` (remote walk shares it as `Arc<PathFilter>`, so `PathFilter: Clone + Send + Sync`); `walk_local_tree` and `walk_local_dir` gain a final `hash_unknown: bool` parameter: when false, a file without a cached SHA-1 gets `sha1: None` instead of being hashed (Task 8 uses it; all existing callers pass `true`). The walks check `filter.allows(relative, is_dir)` where they checked the exclude list; an unallowed folder is not entered.
+- [ ] **Step 3: Implement.** Walks take `&PathFilter` (remote walk shares it as `Arc<PathFilter>`, so `PathFilter: Clone + Send + Sync`); `walk_local_tree` and `walk_local_dir` gain a final `hash_unknown: bool` parameter: when false, a file without a cached SHA-1 gets `sha1: None` instead of being hashed (Task 8 uses it; all existing callers pass `true`). The walks check `filter.allows(relative, is_dir)` where they checked the exclude list; a `Skip` folder is not entered, a `PassThrough` folder is entered and listed. `sync_root` and `dry_run` call `prune_pass_through` between the walks and `reconcile`.
 - [ ] **Step 4: Run** `cargo test` — Expected: PASS.
 - [ ] **Step 5: Commit** `feat(config): include patterns per sync root`
 
@@ -186,7 +216,8 @@ plus `walk_skips_paths_outside_include` in `guard_tests`: root with `include = [
 - Test: `src/sync/mod.rs` (`guard_tests`)
 
 **Interfaces:**
-- Consumes: `PathFilter::new`, `Side` (Task 2).
+- Consumes: `PathFilter::new`, `Side`, `Verdict` (Task 2).
+- Produces: `SyncEngine::ensure_remote_parents(&self, root_index: i64, relative_path: &str) -> Result<String>`: returns the Box ID of the parent folder of `relative_path`, creating each missing folder of the chain on Box from the top down (`create_folder`; when it fails with "already exists", find the folder by name with `list_folder_items` on the parent and use its ID) and recording each one as a `folder` entry in `sync_entries`. `resolve_parent_id` and `resolve_parent_id_from_db` call it where they give up today.
 
 - [ ] **Step 1: Write the failing tests** (they fail today because the engine goes to Box and gets "Not authenticated")
 
@@ -210,8 +241,16 @@ async fn targeted_remote_change_skips_excluded_file() {
 }
 ```
 
+```rust
+#[tokio::test]
+async fn targeted_pass_through_folder_event_does_nothing() {
+    // include ["**/*.pdf"], local folder "a" with "a/notes.txt"; no Box call may happen
+    assert!(engine.sync_local_change(0, "a").await.is_ok());
+}
+```
+
 - [ ] **Step 2: Run** `cargo test targeted_` — Expected: FAIL with "Not authenticated".
-- [ ] **Step 3: Implement.** After the path is known (and before any Box call), compute `is_dir` from the local `symlink_metadata`, else the DB entry type, else false, and return `Ok(SyncOutcome::default())` with a `debug!` when `!PathFilter::new(root, side).allows(path, is_dir)`. Local uses `Side::Local`, remote `Side::Remote`.
+- [ ] **Step 3: Implement.** After the path is known (and before any Box call), compute `is_dir` from the local `symlink_metadata`, else the DB entry type, else false, and return `Ok(SyncOutcome::default())` with a `debug!` unless `PathFilter::new(root, side).verdict(path, is_dir) == Verdict::Sync`. A pass-through folder thus syncs only through its files: an upload creates the missing chain with `ensure_remote_parents`, a download already creates local parents (`downloader.rs` `create_dir_all`), and the next full sync records local-only folder entries. Local uses `Side::Local`, remote `Side::Remote`. `ensure_remote_parents` needs Box, so it has no offline test; check that `resolve_parent_id` still returns the root folder ID for a top-level path without touching Box.
 - [ ] **Step 4: Run** `cargo test` — Expected: PASS.
 - [ ] **Step 5: Changelog and commit.** CHANGES.md `### Fixed`: a file matching `exclude` was still uploaded when it was saved while boxyncd was running, and downloaded when it changed on Box; such files now stay out of the sync in both cases. Commit `fix(sync): watcher and Box events respect exclude`.
 
@@ -386,11 +425,11 @@ Parsing (spec "Filter file format"): BOM stripped; `FF FE`/`FE FF` start → `Er
 - Produces:
   - `pub(crate) enum RootFilter { Waiting, Ready(PathFilter) }`.
   - `SyncEngine::root_filter(&self, root_index: i64, side: Side) -> Result<RootFilter>`: no `filter_file` → `Ready(PathFilter::new)`; with `filter_file`: `Ready(new(..).with_rules(confirmed))` only if a state row exists whose `local_path`/`filter_file` equal the config and `confirmed_rules` is set; otherwise `Waiting`. Read-only (safe for `dry_run` on a read-only pool).
-  - `root_has_content_at(base_path: &Path, filter: &PathFilter) -> bool`: for each `filter.probe_dirs()` folder, read it shallowly; true on the first child `c` with `filter.allows(dir/c, is_dir)`.
+  - `root_has_content_at(base_path: &Path, filter: &PathFilter) -> bool`: for each `filter.probe_dirs()` folder, read it shallowly; true on the first child `c` with `filter.allows(dir/c, is_dir)`. A pass-through folder counts: the probe asks "is the shared folder there", not "is there a file to sync", so a mounted root whose PDFs are all in subfolders is not suspended.
 
 Behaviour: `Waiting` makes `sync_root` return `Ok(SyncOutcome::default())` with an `info!` naming the filter file, before the vanished-root guard and before `create_dir_all`; `sync_local_change` and `sync_remote_change` return early the same way (`debug!`); `dry_run` returns `Ok(vec![])` for that root. Task 3's `PathFilter::new` calls become `root_filter`.
 
-- [ ] **Step 1: Write failing tests**: `waiting_root_syncs_nothing` (root with `filter_file`, no state row, local file present, DB entry present; `sync_root` → Ok, no suspension row, `sync_local_change` → Ok without Box); `waiting_root_is_never_suspended` (empty folder, 5 DB entries, `sync_root` → `state::is_suspended` false); `probe_finds_content_below_include` (include `["Projects/Beta/Drawings/**"]`, only file `Projects/Beta/Drawings/a.dwg` → true; same tree with an empty `Projects` → false); `stale_binding_is_waiting` (state row confirmed for another `filter_file` → `Waiting`).
+- [ ] **Step 1: Write failing tests**: `waiting_root_syncs_nothing` (root with `filter_file`, no state row, local file present, DB entry present; `sync_root` → Ok, no suspension row, `sync_local_change` → Ok without Box); `waiting_root_is_never_suspended` (empty folder, 5 DB entries, `sync_root` → `state::is_suspended` false); `probe_finds_content_below_include` (include `["Projects/Beta/Drawings/**"]`, only file `Projects/Beta/Drawings/a.dwg` → true; same tree with an empty `Projects` → false); `probe_counts_pass_through_folder` (include `["**/*.pdf"]`, root holds only folder `a` with `a/x.pdf` → true); `stale_binding_is_waiting` (state row confirmed for another `filter_file` → `Waiting`).
 - [ ] **Step 2: Run** `cargo test guard_tests` — Expected: FAIL.
 - [ ] **Step 3: Implement.** Update existing `root_has_content_at` tests to pass `PathFilter::new(&root, Side::Local)` built from a default root; their expectations stay.
 - [ ] **Step 4: Run** `cargo test` — Expected: PASS.
