@@ -90,13 +90,12 @@ impl BoxClient {
     /// Delete an empty folder. Box refuses a folder that still holds items
     /// (error code `folder_not_empty`); boxyncd never deletes a folder
     /// together with its content.
-    pub async fn delete_folder(&self, folder_id: &str, etag: Option<&str>) -> Result<()> {
-        let mut req = self.api_request(Method::DELETE, &format!("/folders/{folder_id}"));
-        if let Some(etag) = etag {
-            req = req.header("if-match", etag);
-        }
-
-        let resp = req
+    ///
+    /// Sent without `If-Match`: a folder's etag changes whenever its children
+    /// change, so a stored one is stale as soon as the children are deleted.
+    pub async fn delete_folder(&self, folder_id: &str) -> Result<()> {
+        let resp = self
+            .api_request(Method::DELETE, &format!("/folders/{folder_id}"))
             .send()
             .await
             .with_context(|| format!("Failed to delete folder {folder_id}"))?;
@@ -107,10 +106,6 @@ impl BoxClient {
         } else {
             resp.text().await.unwrap_or_default()
         };
-        super::client::delete_outcome(
-            status,
-            &body,
-            &format!("Folder {folder_id} was modified (etag mismatch)"),
-        )
+        super::client::delete_outcome(status, &body, &format!("Folder {folder_id} was modified"))
     }
 }

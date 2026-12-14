@@ -779,9 +779,7 @@ impl SyncEngine {
                 is_dir,
             } => {
                 if *is_dir {
-                    return self
-                        .delete_remote_dir(root_index, box_id, etag.as_deref())
-                        .await;
+                    return self.delete_remote_dir(root_index, box_id).await;
                 }
                 tracing::info!(box_id = %box_id, "deleting on Box");
                 self.client.delete_file(box_id, etag.as_deref()).await?;
@@ -1706,7 +1704,6 @@ impl SyncEngine {
         &self,
         root_index: i64,
         box_id: &str,
-        etag: Option<&str>,
     ) -> Result<SyncOutcome> {
         let mut outcome = SyncOutcome::default();
         let folder = state::get_by_box_id(&self.pool, root_index, box_id).await?;
@@ -1725,7 +1722,7 @@ impl SyncEngine {
 
         let path = folder.as_ref().map_or(box_id, |f| f.relative_path.as_str());
         tracing::info!(path = %path, box_id = %box_id, "deleting folder on Box");
-        match self.client.delete_folder(box_id, etag).await {
+        match self.client.delete_folder(box_id).await {
             Ok(()) => outcome.modified_remote = true,
             Err(e) => match classify_delete_error(&e) {
                 DeleteFailure::NotFound => tracing::debug!(path = %path, "already gone on Box"),
@@ -1762,7 +1759,7 @@ impl SyncEngine {
         let result = if entry.entry_type == "folder" {
             // No etag: Box only ever deletes an empty folder here, and a
             // folder's stored etag may be stale.
-            self.client.delete_folder(box_id, None).await
+            self.client.delete_folder(box_id).await
         } else {
             tracing::info!(path = %rel, "deleting on Box");
             self.client
