@@ -21,7 +21,6 @@ const TOP_LEVEL: &str = "(top level)";
 
 /// A number of files and their total size.
 #[derive(Default, Clone, Copy, PartialEq, Debug)]
-#[allow(dead_code)] // used by Task 9 (report builder)
 pub struct Counts {
     pub files: u64,
     pub bytes: u64,
@@ -36,7 +35,6 @@ impl Counts {
 
 /// What the rules in a filter file would do, computed without transfers.
 #[derive(Default, Clone, PartialEq, Debug)]
-#[allow(dead_code)] // used by Task 9 (report builder)
 pub struct ReportData {
     pub total: Counts,
     pub identical: Counts,
@@ -71,7 +69,6 @@ enum Kind {
 /// Sort every file into what a sync would do with it. `local` and `remote`
 /// are already walked with `candidate`; `remote` is `None` when Box could
 /// not be reached.
-#[allow(dead_code)] // used by Task 9 (report builder)
 pub fn classify(
     local: &[LocalEntry],
     remote: Option<&[RemoteEntry]>,
@@ -181,14 +178,12 @@ pub fn classify(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // used by Task 9 (report builder)
 pub enum ReportStatus {
     Active,
     NotActive,
     Errors,
 }
 
-#[allow(dead_code)] // used by Task 9 (report builder)
 pub struct ReportInput<'a> {
     pub status: ReportStatus,
     pub generated_at: DateTime<Utc>,
@@ -205,7 +200,6 @@ pub struct ReportInput<'a> {
 }
 
 /// Binary units with one decimal, followed by the exact byte count.
-#[allow(dead_code)] // used by Task 9 (report builder)
 pub fn human_bytes(n: u64) -> String {
     const UNITS: [&str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"];
     if n < 1024 {
@@ -233,7 +227,6 @@ fn counts_line(out: &mut String, label: &str, c: &Counts) {
 }
 
 /// The report as plain text for a person, not a developer.
-#[allow(dead_code)] // used by Task 9 (report builder)
 pub fn render(input: &ReportInput) -> String {
     let mut out = String::new();
 

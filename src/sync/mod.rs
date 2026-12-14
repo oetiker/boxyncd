@@ -1,6 +1,7 @@
 pub mod conflict;
 mod downloader;
 pub mod filter;
+mod filter_flow;
 mod filter_report;
 pub mod local_watcher;
 pub mod reconciler;
@@ -2425,7 +2426,7 @@ mod guard_tests {
 
     use super::state;
 
-    async fn mem_pool() -> sqlx::SqlitePool {
+    pub(crate) async fn mem_pool() -> sqlx::SqlitePool {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
         pool
@@ -2440,7 +2441,7 @@ mod guard_tests {
         offline_engine_with(pool, token_dir, crate::config::auth_only_config())
     }
 
-    fn offline_engine_with(
+    pub(crate) fn offline_engine_with(
         pool: sqlx::SqlitePool,
         token_dir: &Path,
         mut cfg: crate::config::Config,

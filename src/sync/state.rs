@@ -392,8 +392,6 @@ pub async fn get_filter_state(pool: &SqlitePool, root_index: i64) -> Result<Opti
 
 /// Bind a root to a local path and filter file. Inserts a fresh (waiting) row;
 /// if the stored paths differ, every other column is reset to NULL.
-// Used by Task 7 (filter reconciler).
-#[allow(dead_code)]
 pub async fn bind_filter_state(
     pool: &SqlitePool,
     root_index: i64,
@@ -428,8 +426,6 @@ pub async fn bind_filter_state(
 }
 
 /// Remove the filter state of a root.
-// Used by Task 7 (filter reconciler).
-#[allow(dead_code)]
 pub async fn drop_filter_state(pool: &SqlitePool, root_index: i64) -> Result<()> {
     sqlx::query("DELETE FROM sync_filter_state WHERE sync_root_index = ?")
         .bind(root_index)
@@ -440,8 +436,6 @@ pub async fn drop_filter_state(pool: &SqlitePool, root_index: i64) -> Result<()>
 }
 
 /// Store the rules the user confirmed, with their key and confirmation time.
-// Used by Task 7 (filter reconciler).
-#[allow(dead_code)]
 pub async fn confirm_filter(
     pool: &SqlitePool,
     root_index: i64,
@@ -465,8 +459,6 @@ pub async fn confirm_filter(
 }
 
 /// Record what was last reported to the user about the filter file.
-// Used by Task 9 (filter report).
-#[allow(dead_code)]
 pub async fn record_report(
     pool: &SqlitePool,
     root_index: i64,
@@ -492,8 +484,6 @@ pub async fn record_report(
 }
 
 /// Delete sync entries by id; returns the number of rows removed.
-// Used by Task 7 (filter reconciler).
-#[allow(dead_code)]
 pub async fn delete_entries_by_id(pool: &SqlitePool, ids: &[i64]) -> Result<u64> {
     let mut tx = pool.begin().await.context("Failed to begin transaction")?;
     let mut deleted = 0;

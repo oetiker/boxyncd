@@ -1,10 +1,6 @@
 //! One path filter for the full tree walks: include patterns, exclude
 //! patterns and the control files the daemon manages itself.
 
-// The filter-file parser and confirmation rules are wired in by later
-// tasks of the filter-file feature; drop this then.
-#![allow(dead_code)]
-
 use std::fmt::Write as _;
 use std::path::Path;
 
