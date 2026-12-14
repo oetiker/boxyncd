@@ -22,3 +22,10 @@ updates:
     labels:
       - dependencies
       - no-changelog
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    labels:
+      - dependencies
+      - no-changelog
