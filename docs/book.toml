@@ -13,8 +13,8 @@ additional-js = ["theme/version-selector.js"]
 additional-css = ["theme/version-selector.css"]
 default-theme = "light"
 preferred-dark-theme = "navy"
-git-repository-url = "https://github.com/oetiker/boxyncd"
-edit-url-template = "https://github.com/oetiker/boxyncd/edit/main/docs/{path}"
+git-repository-url = "https://github.com/oposs/boxyncd"
+edit-url-template = "https://github.com/oposs/boxyncd/edit/main/docs/{path}"
 site-url = "/boxyncd/"
 
 [output.html.playground]

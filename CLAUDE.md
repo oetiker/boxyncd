@@ -18,16 +18,19 @@ Always run `cargo clippy -- -D warnings` and `cargo test` before committing.
 
 ## Changelog
 
-Update `CHANGES.md` under the `## Unreleased` section when making user-visible changes.
+Update `CHANGES.md` under the `## [Unreleased]` section when making user-visible changes.
 Use the appropriate subsection: `### New` for features, `### Changed` for modifications, `### Fixed` for bug fixes.
 The release workflow automatically moves unreleased entries into a versioned section.
 
 ## Git workflow
 
-The release workflow (`gh workflow_dispatch`) bumps versions and pushes tags automatically.
-This means the remote may have commits you don't have locally.
+Work on a branch and open a pull request; `main` is protected and needs the
+`ci-passed` and `changelog-updated` checks. A pull request without a user-visible
+change carries the `no-changelog` label.
 
-**Always `git pull --rebase` before pushing.** The CI may have pushed release commits or tag-triggered doc deployments.
+The release flow pushes release branches and merges release pull requests, so the
+remote may have commits you don't have locally. **Always `git pull --rebase` before
+pushing.**
 
 ## Architecture
 
@@ -50,30 +53,34 @@ This means the remote may have commits you don't have locally.
 
 ## GitHub Actions
 
-- `ci.yml` — fmt, clippy, test on push/PR to main
-- `docs.yml` — builds mdBook, deploys versioned docs (dev on push to main, versioned on tag push)
-- `release.yml` — binary-only releases (workflow_dispatch), no doc deployment
+CI and releases follow the repo-infra standard (https://github.com/oposs/repo-infra):
+the workflows call its pieces at `@v2`. Do not copy or edit a piece; check drift with
+`/repo-infra:check`.
+
+- `ci.yml`: ri-ci-rust (fmt, clippy, test), ri-ci-rust-musl, ri-ci-man, plus the
+  `release-verdict` and `ci-passed` jobs.
+- `changelog.yml`: the `changelog-updated` check.
+- `release-pr.yml`: Create release PR (workflow_dispatch).
+- `release-build.yml`: archives for five Unix targets (no Windows: Unix-only APIs),
+  `.deb`/`.rpm` from `nfpm.yaml`, Homebrew bottle and `Formula/boxyncd.rb`.
+  The Box app credentials reach the build through the `BUILD_ENV` secret.
+- `release-publish.yml`: tags, uploads the packages to Gitea, publishes the release.
+- `docs.yml`: builds the mdBook and deploys versioned docs to GitHub Pages.
+- `.github/repo-infra.json`: version files, release assets, Gitea registry, exceptions.
+
+## Manual
+
+`docs/manual.md` is the man page source (`make man` writes `man/boxyncd.1`).
+Update it with every change to commands, options or config keys.
 
 ## Release process
 
-Releases are fully automated via `release.yml` (workflow_dispatch). To trigger:
-
 ```bash
-gh workflow run release.yml -f release_type=bugfix    # 0.3.1 -> 0.3.2
-gh workflow run release.yml -f release_type=feature   # 0.3.1 -> 0.4.0
-gh workflow run release.yml -f release_type=major     # 0.3.1 -> 1.0.0
+gh workflow run release-pr.yml -f release_type=bugfix    # 0.9.0 -> 0.9.1
+gh workflow run release-pr.yml -f release_type=feature   # 0.9.0 -> 0.10.0
+gh workflow run release-pr.yml -f release_type=major     # 0.9.0 -> 1.0.0
 ```
 
-The workflow will:
-
-1. Verify it's running on `main`
-2. Calculate the new version from the latest git tag
-3. Update `Cargo.toml` version
-4. Move `## Unreleased` entries in `CHANGES.md` into a new versioned section
-5. Commit, tag (`vX.Y.Z`), and push to `main`
-6. Build static binaries via `cross` (x86_64-linux-musl, aarch64-linux-musl, x86_64-illumos)
-7. Create a GitHub Release with the changelog excerpt and binary archives
-
-The tag push also triggers `docs.yml` to deploy versioned documentation.
-
-**Important:** After a release, `git pull --rebase` before further work — the CI pushes a version-bump commit.
+Create release PR rolls `[Unreleased]` in `CHANGES.md`, bumps `Cargo.toml` and
+`Cargo.lock`, builds and tests the release branch and opens the release pull request.
+Merging it runs `release-publish.yml`, which tags `vX.Y.Z` and publishes the release.

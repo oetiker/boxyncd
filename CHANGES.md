@@ -4,7 +4,9 @@
 
 ### New
 
+- boxyncd installs from `.deb` and `.rpm` packages in the oposs package registry on gitea.oetiker.ch, from Homebrew (`brew tap oposs/boxyncd`) and with `mise use -g github:oposs/boxyncd`. The README lists the commands.
 - Releases carry archives for macOS on Intel and Apple Silicon. On macOS, `boxyncd service install`, `uninstall`, `status` and `log` stop with `boxyncd service is not supported on macos`; start `boxyncd start` from your own service manager there.
+- `man boxyncd` shows the manual; the archives and packages carry it.
 
 ### Changed
 
@@ -20,6 +22,8 @@
 - Local file names that are not valid UTF-8 (for example Latin-1 names on an old Samba share) now sync to Box under their UTF-8 form, and the local file keeps its name. Before, such a file never uploaded and the log repeated `Cannot open … No such file or directory` on every sync. The new `general.legacy_filename_charset` setting selects `latin1` (default), `iso-8859-15` or `windows-1252`.
 ### Changed
 
+- The project moved to https://github.com/oposs/boxyncd and its documentation to https://oposs.github.io/boxyncd.
+- The release archives no longer contain `boxyncd.service`; `boxyncd service install` writes the unit itself.
 - `exclude` patterns with a folder in front of `**`, such as `node_modules/**`, now match only at the top of the sync folder. Use `node_modules` or `**/node_modules/**` to match at any depth. `*` no longer matches across `/`, so `a*b` no longer excludes `a/x/b`.
 - When a folder is deleted on one side, boxyncd now deletes only the files it synced inside it and removes the folder only once it is empty. Files boxyncd does not sync (for example `exclude` matches) and files changed since the last sync stay, and the log shows `folder kept: it still holds files` (`folder kept on Box: it still holds files` on Box); a file changed locally in a folder deleted on Box is uploaded to Box again, into a new folder of the same name. Before, the whole folder was deleted with everything in it, locally and on Box.
 - A full sync no longer creates a folder on the other side when the folder holds only files boxyncd does not sync (for example `exclude` matches); before, it appeared there empty. A folder created while boxyncd runs still appears on the other side at once. A folder kept after a delete on the other side therefore stays on its own side.

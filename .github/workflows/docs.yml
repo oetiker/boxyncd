@@ -22,7 +22,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  PAGES_URL: "https://oetiker.github.io/boxyncd"
+  PAGES_URL: "https://oposs.github.io/boxyncd"
 
 jobs:
   build:

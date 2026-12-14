@@ -1,15 +1,44 @@
 # Installation
 
+## Packages
+
+### Debian and Ubuntu
+
+```sh
+sudo install -d -m 0755 /etc/apt/keyrings
+sudo curl -fsSL -o /etc/apt/keyrings/gitea-oposs.asc https://gitea.oetiker.ch/api/packages/oposs/debian/repository.key
+echo "deb [signed-by=/etc/apt/keyrings/gitea-oposs.asc] https://gitea.oetiker.ch/api/packages/oposs/debian stable main" | sudo tee /etc/apt/sources.list.d/oposs.list
+sudo apt update && sudo apt install boxyncd
+```
+
+### Fedora, RHEL, Rocky and Alma
+
+```sh
+sudo curl -fsSL -o /etc/yum.repos.d/oposs.repo https://gitea.oetiker.ch/api/packages/oposs/rpm.repo
+sudo dnf install boxyncd
+```
+
+### Homebrew (macOS and Linux)
+
+```sh
+brew tap oposs/boxyncd https://github.com/oposs/boxyncd
+brew trust --formula oposs/boxyncd/boxyncd
+brew install boxyncd
+```
+
+### mise
+
+```sh
+mise use -g github:oposs/boxyncd
+```
+
+### Direct download
+
+Archives for Linux (x86_64, aarch64), macOS (x86_64, Apple Silicon) and illumos (x86_64) are on the [latest release](https://github.com/oposs/boxyncd/releases/latest).
+
 ## Quick Start
 
-1. Download the latest `boxyncd` binary from the
-   [GitHub releases page](https://github.com/oetiker/boxyncd/releases)
-   and place it somewhere in your `PATH`:
-
-   ```bash
-   cp boxyncd ~/.local/bin/
-   chmod +x ~/.local/bin/boxyncd
-   ```
+1. Install boxyncd with one of the methods above.
 
 2. Authenticate with Box.com:
 
@@ -28,7 +57,7 @@
 
 ## Systemd Service
 
-To run boxyncd as a systemd user service:
+On Linux, to run boxyncd as a systemd user service (on illumos the same command sets up an SMF service; on macOS it is not available):
 
 ```bash
 boxyncd service install
