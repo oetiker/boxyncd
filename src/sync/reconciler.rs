@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::state::SyncEntry;
 
@@ -176,6 +176,81 @@ pub fn reconcile(
     deletes.sort_by_key(|(path, _)| std::cmp::Reverse(path.matches('/').count()));
     actions.extend(deletes.into_iter().map(|(_, a)| a));
     actions
+}
+
+/// Drop folders that exist on one side only, are not tracked, and hold only
+/// files boxyncd does not sync. `local_unsynced` and `remote_unsynced` name
+/// the folders in which the tree walk skipped something (an `exclude` match,
+/// a symlink, a Box web link).
+///
+/// Such a folder is one boxyncd kept after it was deleted on the other side,
+/// or one that never held anything to sync: creating it on the other side
+/// would only make an empty folder there. A folder that is empty on its side
+/// is still created, as is one that holds anything boxyncd syncs.
+pub fn prune_unsynced_only_dirs(
+    local: &mut Vec<LocalEntry>,
+    remote: &mut Vec<RemoteEntry>,
+    db: &[SyncEntry],
+    local_unsynced: &HashSet<String>,
+    remote_unsynced: &HashSet<String>,
+) {
+    let db_paths: HashSet<&str> = db.iter().map(|e| e.relative_path.as_str()).collect();
+    let local_items: Vec<(&str, bool)> = local
+        .iter()
+        .map(|e| (e.relative_path.as_str(), e.is_dir))
+        .collect();
+    let remote_items: Vec<(&str, bool)> = remote
+        .iter()
+        .map(|e| (e.relative_path.as_str(), e.is_dir))
+        .collect();
+    let local_paths: HashSet<&str> = local_items.iter().map(|(p, _)| *p).collect();
+    let remote_paths: HashSet<&str> = remote_items.iter().map(|(p, _)| *p).collect();
+    let drop_local = unsynced_only_dirs(&local_items, &remote_paths, &db_paths, local_unsynced);
+    let drop_remote = unsynced_only_dirs(&remote_items, &local_paths, &db_paths, remote_unsynced);
+    for path in drop_local.iter().chain(&drop_remote) {
+        tracing::debug!(path = %path, "folder not synced: it holds only files boxyncd does not sync");
+    }
+    local.retain(|e| !drop_local.contains(&e.relative_path));
+    remote.retain(|e| !drop_remote.contains(&e.relative_path));
+}
+
+/// The one-sided, untracked folders of `items` whose subtree holds nothing
+/// but folders and something the walk skipped.
+fn unsynced_only_dirs(
+    items: &[(&str, bool)],
+    other_side: &HashSet<&str>,
+    db: &HashSet<&str>,
+    unsynced: &HashSet<String>,
+) -> HashSet<String> {
+    let mut children: HashMap<&str, Vec<(&str, bool)>> = HashMap::new();
+    for &(path, is_dir) in items {
+        if let Some((parent, _)) = path.rsplit_once('/') {
+            children.entry(parent).or_default().push((path, is_dir));
+        }
+    }
+    let mut dirs: Vec<&str> = items
+        .iter()
+        .filter(|(_, is_dir)| *is_dir)
+        .map(|(p, _)| *p)
+        .collect();
+    // Deepest first, so a folder sees the verdict on its subfolders.
+    dirs.sort_by_key(|p| std::cmp::Reverse(p.matches('/').count()));
+
+    let mut dropped: HashSet<String> = HashSet::new();
+    for dir in dirs {
+        if other_side.contains(dir) || db.contains(dir) {
+            continue;
+        }
+        let kids = children.get(dir).map(Vec::as_slice).unwrap_or_default();
+        let keeps_something = kids
+            .iter()
+            .any(|(p, is_dir)| !is_dir || !dropped.contains(*p));
+        if keeps_something || (kids.is_empty() && !unsynced.contains(dir)) {
+            continue;
+        }
+        dropped.insert(dir.to_string());
+    }
+    dropped
 }
 
 /// Reconcile a single path across local, remote, and DB.
@@ -613,6 +688,94 @@ mod tests {
             "{actions:?}"
         );
         assert!(pos("b") < pos("e") && pos("e") < pos("d") && pos("a") < pos("d"));
+    }
+
+    fn local_dir(path: &str) -> LocalEntry {
+        LocalEntry {
+            is_dir: true,
+            sha1: None,
+            ..local_file(path, "")
+        }
+    }
+
+    fn unsynced(paths: &[&str]) -> HashSet<String> {
+        paths.iter().map(|p| p.to_string()).collect()
+    }
+
+    fn local_paths(v: &[LocalEntry]) -> Vec<&str> {
+        v.iter().map(|e| e.relative_path.as_str()).collect()
+    }
+
+    #[test]
+    fn untracked_local_folder_with_only_unsynced_files_is_dropped() {
+        // "k" and "k/sub" were kept after a delete on Box: they hold only
+        // files boxyncd does not sync and are no longer tracked.
+        let mut local = vec![local_dir("k"), local_dir("k/sub"), local_dir("new")];
+        let mut remote = vec![];
+        prune_unsynced_only_dirs(
+            &mut local,
+            &mut remote,
+            &[],
+            &unsynced(&["k/sub"]),
+            &HashSet::new(),
+        );
+        // An empty new folder still goes to Box.
+        assert_eq!(local_paths(&local), ["new"]);
+        assert!(reconcile(&local, &remote, &[]).len() == 1);
+    }
+
+    #[test]
+    fn folder_with_synced_content_or_known_folder_stays() {
+        let mut local = vec![
+            local_dir("a"),
+            local_file("a/f.txt", "1"),
+            local_dir("b"),
+            local_dir("c"),
+        ];
+        let mut remote = vec![RemoteEntry {
+            is_dir: true,
+            sha1: None,
+            ..remote_file("c", "", "c")
+        }];
+        let db = vec![SyncEntry {
+            entry_type: "folder".to_string(),
+            ..db_entry("b", "", "", "b")
+        }];
+        prune_unsynced_only_dirs(
+            &mut local,
+            &mut remote,
+            &db,
+            &unsynced(&["a", "b", "c"]),
+            &HashSet::new(),
+        );
+        assert_eq!(local_paths(&local), ["a", "a/f.txt", "b", "c"]);
+        assert_eq!(remote.len(), 1);
+    }
+
+    #[test]
+    fn untracked_remote_folder_with_only_unsynced_files_is_dropped() {
+        let mut local = vec![];
+        let mut remote = vec![
+            RemoteEntry {
+                is_dir: true,
+                sha1: None,
+                ..remote_file("k", "", "k")
+            },
+            RemoteEntry {
+                is_dir: true,
+                sha1: None,
+                ..remote_file("e", "", "e")
+            },
+        ];
+        prune_unsynced_only_dirs(
+            &mut local,
+            &mut remote,
+            &[],
+            &HashSet::new(),
+            &unsynced(&["k"]),
+        );
+        let left: Vec<&str> = remote.iter().map(|e| e.relative_path.as_str()).collect();
+        assert_eq!(left, ["e"]);
     }
 
     #[test]

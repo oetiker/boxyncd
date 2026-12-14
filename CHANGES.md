@@ -13,6 +13,7 @@
 
 - `exclude` patterns with a folder in front of `**`, such as `node_modules/**`, now match only at the top of the sync folder. Use `node_modules` or `**/node_modules/**` to match at any depth. `*` no longer matches across `/`, so `a*b` no longer excludes `a/x/b`.
 - When a folder is deleted on one side, boxyncd now deletes only the files it synced inside it and removes the folder only once it is empty. Files boxyncd does not sync (for example `exclude` matches) and files changed since the last sync stay, and the log shows `folder kept: it holds files boxyncd does not sync`. Before, the whole folder was deleted with everything in it, locally and on Box.
+- A folder that holds only files boxyncd does not sync (for example `exclude` matches) is no longer created as an empty folder on the other side. A folder kept after a delete on the other side therefore stays on its own side, and `folder kept: it holds files boxyncd does not sync` is logged once instead of on every sync.
 - `boxyncd service install` now makes the service wait for the sync folders to be mounted. The systemd unit gets a `RequiresMountsFor=` line for each `[[sync]]` `local_path`, and the SMF manifest on illumos depends on `svc:/system/filesystem/local:default`. Before, boxyncd could start ahead of the mount, find its folder empty and suspend the sync root; run `boxyncd service install` again to get the new dependency.
 
 ### Fixed

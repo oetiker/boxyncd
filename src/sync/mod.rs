@@ -141,7 +141,7 @@ impl SyncEngine {
                 };
 
                 // 1. Walk the remote tree
-                let mut remote_tree = self
+                let (mut remote_tree, remote_unsynced) = self
                     .walk_remote_tree(&root.box_folder_id, "", &remote_filter)
                     .await?;
 
@@ -153,10 +153,17 @@ impl SyncEngine {
                     .collect();
 
                 // 3. Walk the local tree
-                let mut local_tree = self
+                let (mut local_tree, local_unsynced) = self
                     .walk_local_tree(base_path, &local_filter, &db_by_path, true)
                     .await?;
                 local_filter.prune_pass_through(&mut local_tree, &mut remote_tree);
+                reconciler::prune_unsynced_only_dirs(
+                    &mut local_tree,
+                    &mut remote_tree,
+                    &db_entries,
+                    &local_unsynced,
+                    &remote_unsynced,
+                );
 
                 // 4. Reconcile (no execution)
                 let actions = reconciler::reconcile(&local_tree, &remote_tree, &db_entries);
@@ -254,7 +261,7 @@ impl SyncEngine {
 
         // 1. Walk the remote tree
         tracing::debug!("walking remote tree");
-        let mut remote_tree = self
+        let (mut remote_tree, remote_unsynced) = self
             .walk_remote_tree(&root.box_folder_id, "", &remote_filter)
             .await?;
         tracing::debug!(count = remote_tree.len(), "remote entries found");
@@ -268,10 +275,17 @@ impl SyncEngine {
 
         // 3. Walk the local tree (skips SHA1 for files unchanged since last sync)
         tracing::debug!("walking local tree");
-        let mut local_tree = self
+        let (mut local_tree, local_unsynced) = self
             .walk_local_tree(base_path, &local_filter, &db_by_path, true)
             .await?;
         local_filter.prune_pass_through(&mut local_tree, &mut remote_tree);
+        reconciler::prune_unsynced_only_dirs(
+            &mut local_tree,
+            &mut remote_tree,
+            &db_entries,
+            &local_unsynced,
+            &remote_unsynced,
+        );
         tracing::debug!(count = local_tree.len(), "local entries found");
 
         // 4. Reconcile
@@ -411,11 +425,12 @@ impl SyncEngine {
         folder_id: &str,
         prefix: &str,
         filter: &PathFilter,
-    ) -> Result<Vec<RemoteEntry>> {
+    ) -> Result<(Vec<RemoteEntry>, UnsyncedDirs)> {
         let api_sem = Arc::new(Semaphore::new(4));
         let client = Arc::clone(&self.client);
         let filter = Arc::new(filter.clone());
         let mut entries = Vec::new();
+        let mut unsynced = UnsyncedDirs::new();
         let mut join_set = tokio::task::JoinSet::new();
 
         // Seed with the root folder
@@ -432,9 +447,12 @@ impl SyncEngine {
         }
 
         while let Some(result) = join_set.join_next().await {
-            let (folder_entries, subfolders) =
-                result.context("remote tree walk task panicked")??;
-            entries.extend(folder_entries);
+            let listing = result.context("remote tree walk task panicked")??;
+            entries.extend(listing.entries);
+            if listing.holds_unsynced {
+                unsynced.insert(listing.prefix);
+            }
+            let subfolders = listing.subfolders;
 
             for (sub_id, sub_prefix) in subfolders {
                 let sem = Arc::clone(&api_sem);
@@ -447,7 +465,7 @@ impl SyncEngine {
             }
         }
 
-        Ok(entries)
+        Ok((entries, unsynced))
     }
 
     /// Recursively walk the local directory tree, building a flat list of LocalEntry.
@@ -459,26 +477,32 @@ impl SyncEngine {
         filter: &PathFilter,
         db_by_path: &std::collections::HashMap<&'a str, &'a SyncEntry>,
         hash_unknown: bool,
-    ) -> Result<Vec<LocalEntry>> {
+    ) -> Result<(Vec<LocalEntry>, UnsyncedDirs)> {
         let mut entries = Vec::new();
+        let mut unsynced = UnsyncedDirs::new();
         self.walk_local_dir(
             base_path,
             base_path,
+            String::new(),
             filter,
             &mut entries,
+            &mut unsynced,
             db_by_path,
             hash_unknown,
         )
         .await?;
-        Ok(entries)
+        Ok((entries, unsynced))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn walk_local_dir<'a>(
         &'a self,
         base_path: &'a Path,
         dir: &'a Path,
+        dir_rel: String,
         filter: &'a PathFilter,
         entries: &'a mut Vec<LocalEntry>,
+        unsynced: &'a mut UnsyncedDirs,
         db_by_path: &'a std::collections::HashMap<&'a str, &'a SyncEntry>,
         hash_unknown: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
@@ -500,6 +524,7 @@ impl SyncEngine {
                 // Skip symlinks
                 if meta.is_symlink() {
                     tracing::debug!(path = %path.display(), "skipping symlink");
+                    unsynced.insert(dir_rel.clone());
                     continue;
                 }
 
@@ -517,6 +542,7 @@ impl SyncEngine {
                             path = %relative,
                             "skipping non-UTF-8 name: an entry with the same name in UTF-8 exists"
                         );
+                        unsynced.insert(dir_rel.clone());
                         continue;
                     }
                     tracing::debug!(
@@ -529,6 +555,7 @@ impl SyncEngine {
                 // Check include/exclude rules
                 if !filter.allows(&relative, meta.is_dir()) {
                     tracing::debug!(path = %relative, "filtered out (local)");
+                    unsynced.insert(dir_rel.clone());
                     continue;
                 }
 
@@ -545,8 +572,10 @@ impl SyncEngine {
                     self.walk_local_dir(
                         base_path,
                         &path,
+                        relative,
                         filter,
                         entries,
+                        unsynced,
                         db_by_path,
                         hash_unknown,
                     )
@@ -591,6 +620,9 @@ impl SyncEngine {
                         size,
                         modified_at: mtime,
                     });
+                } else {
+                    // A socket, FIFO or device: never synced.
+                    unsynced.insert(dir_rel.clone());
                 }
             }
 
@@ -1581,8 +1613,8 @@ impl SyncEngine {
     /// Walks the tracked entries below `rel`, deepest first: a file goes
     /// (to the trash when `remote_trash_path` is set) only if its content
     /// still equals the last synced state; a folder goes only if it is empty.
-    /// Last, `rel` itself is removed if it is empty. Whatever is kept keeps
-    /// its DB entry.
+    /// Last, `rel` itself is removed if it is empty. A kept file keeps its DB
+    /// entry; a kept folder loses it, as it no longer exists on Box.
     pub(crate) async fn delete_local_dir(
         &self,
         root_index: i64,
@@ -1608,8 +1640,8 @@ impl SyncEngine {
             .await
     }
 
-    /// Remove one local folder if it is empty; a missing folder only loses its
-    /// DB entry.
+    /// Remove one local folder if it is empty. A missing or non-empty folder
+    /// only loses its DB entry.
     async fn remove_local_folder(
         &self,
         base_path: &Path,
@@ -1632,8 +1664,12 @@ impl SyncEngine {
             Ok(_) => match tokio::fs::remove_dir(&full_path).await {
                 Ok(()) => tracing::info!(path = %rel, "deleted local folder"),
                 Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+                    // The folder is gone on Box, so it is no longer tracked:
+                    // the next sync neither retries the delete nor uses its
+                    // old Box ID. A changed file inside is uploaded into a
+                    // new folder on Box; unsynced files alone do not bring it
+                    // back there.
                     tracing::info!(path = %rel, "folder kept: it holds files boxyncd does not sync");
-                    return Ok(());
                 }
                 Err(e) => {
                     return Err(e)
@@ -1698,8 +1734,9 @@ impl SyncEngine {
     /// Walks the tracked entries below the folder, deepest first, and deletes
     /// each on its own: a file with its last synced etag, a folder only when
     /// empty. Entries that are back on the local disk are left alone. Last,
-    /// the folder itself goes if it is empty. Whatever Box refuses to delete
-    /// keeps its DB entry; an item already gone on Box loses it.
+    /// the folder itself goes if it is empty. A file Box refuses to delete
+    /// keeps its DB entry; an item already gone on Box loses it, and so does
+    /// a folder kept because it holds files boxyncd does not sync.
     pub(crate) async fn delete_remote_dir(
         &self,
         root_index: i64,
@@ -1727,8 +1764,9 @@ impl SyncEngine {
             Err(e) => match classify_delete_error(&e) {
                 DeleteFailure::NotFound => tracing::debug!(path = %path, "already gone on Box"),
                 DeleteFailure::NotEmpty => {
+                    // No longer tracked: the next sync does not retry, and
+                    // unsynced files alone do not bring the folder back locally.
                     tracing::info!(path = %path, "folder kept on Box: it holds files boxyncd does not sync");
-                    return Ok(outcome);
                 }
                 DeleteFailure::Modified => {
                     tracing::info!(path = %path, "folder kept on Box: it changed since the last sync");
@@ -1772,7 +1810,7 @@ impl SyncEngine {
                 DeleteFailure::NotFound => false,
                 DeleteFailure::NotEmpty => {
                     tracing::info!(path = %rel, "folder kept on Box: it holds files boxyncd does not sync");
-                    return Ok(false);
+                    false
                 }
                 DeleteFailure::Modified => {
                     tracing::info!(path = %rel, "kept on Box: it changed since the last sync");
@@ -2173,13 +2211,27 @@ async fn locally_modified_files(
     modified
 }
 
+/// Folders (relative paths, "" for the root) in which a tree walk skipped
+/// something boxyncd does not sync.
+pub(crate) type UnsyncedDirs = std::collections::HashSet<String>;
+
+/// One listed remote folder.
+struct RemoteListing {
+    prefix: String,
+    entries: Vec<RemoteEntry>,
+    /// Subfolders to recurse into: (Box ID, relative path).
+    subfolders: Vec<(String, String)>,
+    /// Whether the folder holds an item boxyncd does not sync.
+    holds_unsynced: bool,
+}
+
 /// List a single remote folder, returning its entries and subfolders to recurse into.
 async fn list_remote_folder(
     client: &BoxClient,
     folder_id: &str,
     prefix: &str,
     filter: &PathFilter,
-) -> Result<(Vec<RemoteEntry>, Vec<(String, String)>)> {
+) -> Result<RemoteListing> {
     let items = client.list_folder_items(folder_id).await?;
 
     let prefix_display = if prefix.is_empty() { "/" } else { prefix };
@@ -2187,6 +2239,7 @@ async fn list_remote_folder(
 
     let mut entries = Vec::new();
     let mut subfolders = Vec::new();
+    let mut holds_unsynced = false;
 
     for item in &items {
         let relative_path = if prefix.is_empty() {
@@ -2198,6 +2251,7 @@ async fn list_remote_folder(
         // Check include/exclude rules
         if !filter.allows(&relative_path, item.is_folder()) {
             tracing::debug!(path = %relative_path, "filtered out (remote)");
+            holds_unsynced = true;
             continue;
         }
 
@@ -2228,11 +2282,18 @@ async fn list_remote_folder(
                     .clone()
                     .or(item.modified_at.clone()),
             });
+        } else {
+            // Web links and other types are not synced.
+            holds_unsynced = true;
         }
-        // Skip web_links and other types
     }
 
-    Ok((entries, subfolders))
+    Ok(RemoteListing {
+        prefix: prefix.to_string(),
+        entries,
+        subfolders,
+        holds_unsynced,
+    })
 }
 
 #[cfg(test)]
@@ -2480,6 +2541,7 @@ mod guard_tests {
             .walk_local_tree(p, &default_filter(), &db, true)
             .await
             .unwrap()
+            .0
             .into_iter()
             .map(|e| e.relative_path)
             .collect();
@@ -2514,6 +2576,7 @@ mod guard_tests {
             .walk_local_tree(p, &filter, &std::collections::HashMap::new(), true)
             .await
             .unwrap()
+            .0
             .into_iter()
             .map(|e| (e.relative_path, e.is_dir))
             .collect();
@@ -2525,6 +2588,32 @@ mod guard_tests {
                 ("keep/a.txt".to_string(), false)
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn walk_reports_folders_holding_unsynced_files() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        let p = root.path();
+        tokio::fs::create_dir_all(p.join("k/sub")).await.unwrap();
+        tokio::fs::write(p.join("k/sub/x.tmp"), b"x").await.unwrap();
+        tokio::fs::create_dir(p.join("empty")).await.unwrap();
+        tokio::fs::create_dir(p.join("full")).await.unwrap();
+        tokio::fs::write(p.join("full/a.txt"), b"a").await.unwrap();
+
+        let mut sr: crate::config::SyncRoot =
+            toml::from_str("local_path='/s'\nbox_folder_id='1'").unwrap();
+        sr.exclude = vec!["*.tmp".into()];
+        let filter = super::PathFilter::new(&sr, super::Side::Local);
+
+        let engine = offline_engine(mem_pool().await, tokens.path());
+        let (_, unsynced) = engine
+            .walk_local_tree(p, &filter, &std::collections::HashMap::new(), true)
+            .await
+            .unwrap();
+        let mut got: Vec<&str> = unsynced.iter().map(String::as_str).collect();
+        got.sort();
+        assert_eq!(got, ["k/sub"]);
     }
 
     #[tokio::test]
@@ -2802,13 +2891,15 @@ mod guard_tests {
         let base = root.path();
         let pool = tracked_folder(base, b"t", None).await;
         tokio::fs::write(base.join("d/x.tmp"), b"x").await.unwrap();
-        let engine = targeted_engine(base, tokens.path(), &["*"], &[], pool.clone());
+        let engine = targeted_engine(base, tokens.path(), &["*"], &["*.tmp"], pool.clone());
 
         engine.delete_local_dir(0, base, "d").await.unwrap();
 
         assert!(!base.join("d/t.txt").exists());
         assert!(base.join("d/x.tmp").exists());
-        assert!(state::get_by_path(&pool, 0, "d").await.unwrap().is_some());
+        // The kept folder is no longer tracked, so the next sync does not
+        // try to delete it again.
+        assert!(state::get_by_path(&pool, 0, "d").await.unwrap().is_none());
         assert!(
             state::get_by_path(&pool, 0, "d/t.txt")
                 .await
@@ -2834,7 +2925,9 @@ mod guard_tests {
                 .unwrap()
                 .is_some()
         );
-        assert!(state::get_by_path(&pool, 0, "d").await.unwrap().is_some());
+        // The folder entry goes, so a re-upload of t.txt creates a new
+        // folder on Box instead of using the deleted one.
+        assert!(state::get_by_path(&pool, 0, "d").await.unwrap().is_none());
     }
 
     #[tokio::test]
