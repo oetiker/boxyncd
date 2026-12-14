@@ -5,7 +5,7 @@ Branch: `feat/sync-filter-file` (stacked on `feat/latin1-names-alert-mounts`)
 
 ## Intent
 
-A sync root such as `/share/z43-sales/SPEAG_USA` on fugu is a Samba share.
+A sync root such as `/share/sales/projects` on an illumos file server is a Samba share.
 The person who decides which parts of it go to Box often has only Samba
 access: they cannot read `config.toml`, the service log or `boxyncd status`.
 They need a way to choose what is synced, and to see what their choice will
@@ -65,7 +65,7 @@ report and confirmed it.
 - Some roots are large (tens of thousands of files). Building a report must
   not transfer file content and must not compute SHA-1 of files that are not
   already known.
-- On fugu boxyncd runs as root; elsewhere it runs as a normal user (systemd
+- On that file server boxyncd runs as root; elsewhere it runs as a normal user (systemd
   user service). Setting owner and group may fail for a normal user when the
   folder belongs to someone else: log it and continue.
 
@@ -100,7 +100,7 @@ current behaviour, no deletes.
 
 ```toml
 [[sync]]
-local_path = "/share/z43-sales/SPEAG_USA"
+local_path = "/share/sales/projects"
 box_folder_id = "123"
 include = ["*"]                       # new, default ["*"]
 exclude = ["*.tmp"]
@@ -118,7 +118,7 @@ filter_file = "boxyncd-filter.txt"    # new, optional, relative to local_path
 ### Filter file format
 
 ```
-# boxyncd sync filter for /share/z43-sales/SPEAG_USA
+# boxyncd sync filter for /share/sales/projects
 # INC: a path is synced only if it matches one of these
 # EXC: ... and none of these
 # CNF: the key from the report, confirms what the report shows

@@ -2268,7 +2268,7 @@ fn action_path(action: &SyncAction) -> Option<&str> {
 
 /// Write the alert breadcrumb into `base_path` only if that folder exists and
 /// holds content other than boxyncd's own control files. Never creates it:
-/// on fugu (2026-12-05) the ZFS dataset holding the root was not mounted,
+/// on an illumos host (2026-12-05) the ZFS dataset holding the root was not mounted,
 /// and creating the root on the bare mount point made it non-empty, so
 /// `zfs mount` of the real dataset failed. An existing but empty mount
 /// point is just as unmounted, so the same holds for it. Returns true if
@@ -2915,7 +2915,7 @@ mod guard_tests {
     #[tokio::test]
     async fn local_alert_never_creates_missing_root() {
         let parent = tempfile::tempdir().unwrap();
-        let root = parent.path().join("SPEAG_USA");
+        let root = parent.path().join("projects");
         assert!(
             !super::write_local_alert(&root, "alert", &local_filter(&[], &[]), Default::default())
                 .await

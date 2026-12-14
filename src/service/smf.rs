@@ -161,7 +161,7 @@ mod tests {
 
     #[test]
     fn manifest_waits_for_local_filesystems() {
-        // On fugu (2026-12-05) boxyncd started before /share was mounted and
+        // On an illumos host (2026-12-05) boxyncd started before /share was mounted and
         // suspended its root; filesystem/local covers the ZFS mounts.
         let m = generate_manifest(std::path::Path::new("/opt/boxyncd/bin/boxyncd"), None);
         assert!(m.contains(r#"<service_fmri value="svc:/system/filesystem/local:default"/>"#));
