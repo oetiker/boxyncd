@@ -140,8 +140,7 @@ enum LocalChangeKind {
 
 /// Classify a local change event. The alert file and the filter report are
 /// ignored, the root's filter file is reported as such. Anything else is
-/// checked for being just an echo (e.g. from our own tree walk updating
-/// atime). That check uses the inode change time (ctime) — it cannot be set
+/// checked for being just an echo (e.g. from our own downloads). That check uses the inode change time (ctime) — it cannot be set
 /// by user-space, so if ctime predates the last sync the file is truly unchanged.
 async fn check_local_change(
     pool: &sqlx::SqlitePool,
@@ -213,24 +212,6 @@ async fn check_local_change(
     } else {
         LocalChangeKind::Path(relative)
     }
-}
-
-/// What identifies one state of a file: inode, size and inode change time.
-/// Reading a file leaves all three alone.
-type FileStamp = (u64, u64, i64, i64);
-
-/// Whether an event on a root's filter file is a real change. Reading the
-/// file for a report fires an event too; that one finds the stamp unchanged.
-fn filter_file_changed(
-    stamps: &mut std::collections::HashMap<usize, Option<FileStamp>>,
-    root: usize,
-    path: &std::path::Path,
-) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let stamp = std::fs::symlink_metadata(path)
-        .ok()
-        .map(|m| (m.ino(), m.size(), m.ctime(), m.ctime_nsec()));
-    stamps.insert(root, stamp) != Some(stamp)
 }
 
 /// The roots with a filter file whose local folder exists. Roots with a
@@ -334,7 +315,6 @@ async fn main() -> Result<()> {
             // Filter files are processed in the background, one at a time
             // per root, once they have been quiet for a while.
             let mut filter_sched = sync::FilterScheduler::new();
-            let mut filter_stamps = std::collections::HashMap::new();
             mark_filter_roots(&mut filter_sched, &cfg);
             let (filter_tx, mut filter_rx) = tokio::sync::mpsc::unbounded_channel();
             let mut filter_timer = tokio::time::interval(std::time::Duration::from_secs(1));
@@ -412,18 +392,11 @@ async fn main() -> Result<()> {
                                 pending_local.insert((change.root_index, relative_path));
                             }
                             LocalChangeKind::FilterFile => {
-                                if filter_file_changed(&mut filter_stamps, change.root_index, &change.path) {
-                                    tracing::debug!(
-                                        root_index = change.root_index,
-                                        "filter file changed"
-                                    );
-                                    filter_sched.mark(change.root_index, std::time::Instant::now());
-                                } else {
-                                    tracing::debug!(
-                                        path = %change.path.display(),
-                                        "ignoring unchanged filter file"
-                                    );
-                                }
+                                tracing::debug!(
+                                    root_index = change.root_index,
+                                    "filter file changed"
+                                );
+                                filter_sched.mark(change.root_index, std::time::Instant::now());
                             }
                             LocalChangeKind::Ignore => {
                                 tracing::debug!(
@@ -1144,24 +1117,5 @@ mod tests {
             kind("boxyncd-filter.txt").await,
             LocalChangeKind::Path("boxyncd-filter.txt".into())
         );
-    }
-
-    #[test]
-    fn filter_file_read_is_no_change() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("boxyncd-filter.txt");
-        let mut stamps = std::collections::HashMap::new();
-        std::fs::write(&path, b"INC a").unwrap();
-        assert!(filter_file_changed(&mut stamps, 0, &path));
-        std::fs::read(&path).unwrap();
-        assert!(!filter_file_changed(&mut stamps, 0, &path));
-        // Another root has stamps of its own.
-        assert!(filter_file_changed(&mut stamps, 1, &path));
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        std::fs::write(&path, b"INC a").unwrap();
-        assert!(filter_file_changed(&mut stamps, 0, &path));
-        std::fs::remove_file(&path).unwrap();
-        assert!(filter_file_changed(&mut stamps, 0, &path));
-        assert!(!filter_file_changed(&mut stamps, 0, &path));
     }
 }
