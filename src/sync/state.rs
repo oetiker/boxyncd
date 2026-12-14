@@ -350,6 +350,169 @@ pub async fn list_suspended(pool: &SqlitePool) -> Result<Vec<SuspendedRoot>> {
         .collect())
 }
 
+/// Per-root state of the sync filter file (confirmed rules and last report).
+// Used by the filter reconciler (Task 7) and the status/report code (Task 9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct FilterState {
+    pub sync_root_index: i64,
+    pub local_path: String,
+    pub filter_file: String,
+    pub confirmed_rules: Option<String>,
+    pub confirmed_key: Option<String>,
+    pub confirmed_at: Option<String>,
+    pub reported_key: Option<String>,
+    pub reported_at: Option<String>,
+    pub reported_source_cnf: Option<String>,
+    pub source_sha256: Option<String>,
+}
+
+fn filter_state_from_row(r: &sqlx::sqlite::SqliteRow) -> FilterState {
+    FilterState {
+        sync_root_index: r.get("sync_root_index"),
+        local_path: r.get("local_path"),
+        filter_file: r.get("filter_file"),
+        confirmed_rules: r.get("confirmed_rules"),
+        confirmed_key: r.get("confirmed_key"),
+        confirmed_at: r.get("confirmed_at"),
+        reported_key: r.get("reported_key"),
+        reported_at: r.get("reported_at"),
+        reported_source_cnf: r.get("reported_source_cnf"),
+        source_sha256: r.get("source_sha256"),
+    }
+}
+
+/// Load the filter state of a root, if it has one.
+// Used by Task 7 (filter reconciler).
+#[allow(dead_code)]
+pub async fn get_filter_state(pool: &SqlitePool, root_index: i64) -> Result<Option<FilterState>> {
+    let row = sqlx::query("SELECT * FROM sync_filter_state WHERE sync_root_index = ?")
+        .bind(root_index)
+        .fetch_optional(pool)
+        .await
+        .context("Failed to query filter state")?;
+    Ok(row.as_ref().map(filter_state_from_row))
+}
+
+/// Bind a root to a local path and filter file. Inserts a fresh (waiting) row;
+/// if the stored paths differ, every other column is reset to NULL.
+// Used by Task 7 (filter reconciler).
+#[allow(dead_code)]
+pub async fn bind_filter_state(
+    pool: &SqlitePool,
+    root_index: i64,
+    local_path: &str,
+    filter_file: &str,
+) -> Result<FilterState> {
+    sqlx::query(
+        r#"INSERT INTO sync_filter_state (sync_root_index, local_path, filter_file)
+           VALUES (?, ?, ?)
+           ON CONFLICT(sync_root_index) DO UPDATE SET
+               local_path = excluded.local_path,
+               filter_file = excluded.filter_file,
+               confirmed_rules = NULL,
+               confirmed_key = NULL,
+               confirmed_at = NULL,
+               reported_key = NULL,
+               reported_at = NULL,
+               reported_source_cnf = NULL,
+               source_sha256 = NULL
+           WHERE local_path != excluded.local_path
+              OR filter_file != excluded.filter_file"#,
+    )
+    .bind(root_index)
+    .bind(local_path)
+    .bind(filter_file)
+    .execute(pool)
+    .await
+    .context("Failed to bind filter state")?;
+    get_filter_state(pool, root_index)
+        .await?
+        .context("Filter state missing after bind")
+}
+
+/// Remove the filter state of a root.
+// Used by Task 7 (filter reconciler).
+#[allow(dead_code)]
+pub async fn drop_filter_state(pool: &SqlitePool, root_index: i64) -> Result<()> {
+    sqlx::query("DELETE FROM sync_filter_state WHERE sync_root_index = ?")
+        .bind(root_index)
+        .execute(pool)
+        .await
+        .context("Failed to drop filter state")?;
+    Ok(())
+}
+
+/// Store the rules the user confirmed, with their key and confirmation time.
+// Used by Task 7 (filter reconciler).
+#[allow(dead_code)]
+pub async fn confirm_filter(
+    pool: &SqlitePool,
+    root_index: i64,
+    rules: &str,
+    key: &str,
+    at: &str,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE sync_filter_state
+         SET confirmed_rules = ?, confirmed_key = ?, confirmed_at = ?
+         WHERE sync_root_index = ?",
+    )
+    .bind(rules)
+    .bind(key)
+    .bind(at)
+    .bind(root_index)
+    .execute(pool)
+    .await
+    .context("Failed to confirm filter")?;
+    Ok(())
+}
+
+/// Record what was last reported to the user about the filter file.
+// Used by Task 9 (filter report).
+#[allow(dead_code)]
+pub async fn record_report(
+    pool: &SqlitePool,
+    root_index: i64,
+    key: Option<&str>,
+    source_cnf: Option<&str>,
+    source_sha256: &str,
+    at: &str,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE sync_filter_state
+         SET reported_key = ?, reported_source_cnf = ?, source_sha256 = ?, reported_at = ?
+         WHERE sync_root_index = ?",
+    )
+    .bind(key)
+    .bind(source_cnf)
+    .bind(source_sha256)
+    .bind(at)
+    .bind(root_index)
+    .execute(pool)
+    .await
+    .context("Failed to record filter report")?;
+    Ok(())
+}
+
+/// Delete sync entries by id; returns the number of rows removed.
+// Used by Task 7 (filter reconciler).
+#[allow(dead_code)]
+pub async fn delete_entries_by_id(pool: &SqlitePool, ids: &[i64]) -> Result<u64> {
+    let mut tx = pool.begin().await.context("Failed to begin transaction")?;
+    let mut deleted = 0;
+    for id in ids {
+        deleted += sqlx::query("DELETE FROM sync_entries WHERE id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .context("Failed to delete sync entry")?
+            .rows_affected();
+    }
+    tx.commit().await.context("Failed to commit deletion")?;
+    Ok(deleted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -390,5 +553,107 @@ mod tests {
         clear_suspension(&pool, 2).await.unwrap();
         assert!(!is_suspended(&pool, 2).await.unwrap());
         assert!(list_suspended(&pool).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn bind_creates_waiting_row() {
+        let pool = test_pool().await;
+        assert!(get_filter_state(&pool, 0).await.unwrap().is_none());
+        let s = bind_filter_state(&pool, 0, "/data/box", "filter.txt")
+            .await
+            .unwrap();
+        assert_eq!(s.sync_root_index, 0);
+        assert_eq!(s.local_path, "/data/box");
+        assert_eq!(s.filter_file, "filter.txt");
+        assert!(s.confirmed_rules.is_none());
+        assert!(s.confirmed_key.is_none());
+        assert!(s.confirmed_at.is_none());
+        assert!(s.reported_key.is_none());
+        assert!(s.reported_at.is_none());
+        assert!(s.reported_source_cnf.is_none());
+        assert!(s.source_sha256.is_none());
+        assert!(get_filter_state(&pool, 0).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn rebind_same_paths_keeps_confirmation() {
+        let pool = test_pool().await;
+        bind_filter_state(&pool, 0, "/data/box", "filter.txt")
+            .await
+            .unwrap();
+        confirm_filter(&pool, 0, "rules", "key1", "2026-12-11T00:00:00Z")
+            .await
+            .unwrap();
+        let s = bind_filter_state(&pool, 0, "/data/box", "filter.txt")
+            .await
+            .unwrap();
+        assert_eq!(s.confirmed_rules.as_deref(), Some("rules"));
+        assert_eq!(s.confirmed_key.as_deref(), Some("key1"));
+        assert_eq!(s.confirmed_at.as_deref(), Some("2026-12-11T00:00:00Z"));
+    }
+
+    #[tokio::test]
+    async fn rebind_other_filter_file_resets() {
+        let pool = test_pool().await;
+        bind_filter_state(&pool, 0, "/data/box", "filter.txt")
+            .await
+            .unwrap();
+        confirm_filter(&pool, 0, "rules", "key1", "t")
+            .await
+            .unwrap();
+        record_report(&pool, 0, Some("key1"), Some("cnf"), "sha", "t")
+            .await
+            .unwrap();
+        let s = bind_filter_state(&pool, 0, "/data/box", "other.txt")
+            .await
+            .unwrap();
+        assert_eq!(s.filter_file, "other.txt");
+        assert!(s.confirmed_rules.is_none());
+        assert!(s.confirmed_key.is_none());
+        assert!(s.reported_key.is_none());
+        assert!(s.source_sha256.is_none());
+
+        confirm_filter(&pool, 0, "rules", "key1", "t")
+            .await
+            .unwrap();
+        let s = bind_filter_state(&pool, 0, "/elsewhere", "other.txt")
+            .await
+            .unwrap();
+        assert_eq!(s.local_path, "/elsewhere");
+        assert!(s.confirmed_rules.is_none());
+    }
+
+    #[tokio::test]
+    async fn record_report_round_trip() {
+        let pool = test_pool().await;
+        bind_filter_state(&pool, 0, "/data/box", "filter.txt")
+            .await
+            .unwrap();
+        record_report(&pool, 0, Some("k"), Some("cnf"), "sha", "t1")
+            .await
+            .unwrap();
+        let s = get_filter_state(&pool, 0).await.unwrap().unwrap();
+        assert_eq!(s.reported_key.as_deref(), Some("k"));
+        assert_eq!(s.reported_source_cnf.as_deref(), Some("cnf"));
+        assert_eq!(s.source_sha256.as_deref(), Some("sha"));
+        assert_eq!(s.reported_at.as_deref(), Some("t1"));
+
+        record_report(&pool, 0, None, None, "sha2", "t2")
+            .await
+            .unwrap();
+        let s = get_filter_state(&pool, 0).await.unwrap().unwrap();
+        assert!(s.reported_key.is_none());
+        assert!(s.reported_source_cnf.is_none());
+        assert_eq!(s.source_sha256.as_deref(), Some("sha2"));
+    }
+
+    #[tokio::test]
+    async fn drop_removes_row() {
+        let pool = test_pool().await;
+        bind_filter_state(&pool, 0, "/data/box", "filter.txt")
+            .await
+            .unwrap();
+        drop_filter_state(&pool, 0).await.unwrap();
+        assert!(get_filter_state(&pool, 0).await.unwrap().is_none());
     }
 }
