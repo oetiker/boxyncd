@@ -18,7 +18,7 @@ use tokio::sync::Semaphore;
 use crate::box_api::BoxClient;
 use crate::config::Config;
 use crate::util::{hash, path as sync_path};
-use filter::{PathFilter, Side};
+use filter::{PathFilter, Side, Verdict};
 
 use reconciler::{LocalEntry, RemoteEntry, SyncAction};
 pub use remote_watcher::RemoteEvent;
@@ -1034,10 +1034,102 @@ impl SyncEngine {
             return Ok(box_id);
         }
 
-        anyhow::bail!(
-            "Cannot resolve parent Box folder ID for '{relative_path}'. \
-             Parent directory '{parent_rel}' not found in remote tree or DB."
-        );
+        // Not tracked yet (e.g. a file saved inside a folder that only exists
+        // locally): create the missing folder chain on Box.
+        self.ensure_remote_parents(root_index, relative_path).await
+    }
+
+    /// Return the Box ID of the parent folder of `relative_path`, creating
+    /// each missing folder of the chain on Box from the top down and
+    /// recording it as a `folder` entry.
+    async fn ensure_remote_parents(&self, root_index: i64, relative_path: &str) -> Result<String> {
+        let mut parent_id = self.config.sync[root_index as usize].box_folder_id.clone();
+        let Some((parent_rel, _)) = relative_path.rsplit_once('/') else {
+            return Ok(parent_id);
+        };
+
+        let mut prefix = String::new();
+        for name in parent_rel.split('/') {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(name);
+
+            if let Some(entry) = state::get_by_path(&self.pool, root_index, &prefix).await?
+                && entry.entry_type == "folder"
+                && let Some(box_id) = entry.box_id
+            {
+                parent_id = box_id;
+                continue;
+            }
+
+            tracing::info!(path = %prefix, "creating remote directory");
+            let (folder_id, etag) = match self.client.create_folder(name, &parent_id).await {
+                Ok(f) => (f.id, f.etag),
+                Err(e) if format!("{e:#}").contains("already exists") => {
+                    let items = self.client.list_folder_items(&parent_id).await?;
+                    let found = items
+                        .into_iter()
+                        .find(|i| i.is_folder() && i.name == name)
+                        .with_context(|| {
+                            format!(
+                                "Folder '{name}' reported as existing but not found in {parent_id}"
+                            )
+                        })?;
+                    (found.id, found.etag)
+                }
+                Err(e) => return Err(e),
+            };
+
+            let entry = SyncEntry {
+                id: 0,
+                sync_root_index: root_index,
+                box_id: Some(folder_id.clone()),
+                box_parent_id: Some(parent_id.clone()),
+                entry_type: "folder".into(),
+                relative_path: prefix.clone(),
+                local_sha1: None,
+                remote_sha1: None,
+                remote_etag: etag,
+                remote_version_id: None,
+                remote_modified_at: None,
+                local_modified_at: None,
+                local_size: None,
+                sync_status: "synced".into(),
+                last_sync_at: None,
+                trashed_at: None,
+                trash_path: None,
+                last_error: None,
+                retry_count: 0,
+            };
+            state::upsert(&self.pool, &entry).await?;
+            parent_id = folder_id;
+        }
+
+        Ok(parent_id)
+    }
+
+    /// Whether the filter lets a single-path event through to the engine.
+    /// Pass-through folders sync only via their files, so they are skipped too.
+    async fn targeted_path_allowed(
+        &self,
+        root_index: i64,
+        side: Side,
+        relative_path: &str,
+    ) -> Result<bool> {
+        let root = &self.config.sync[root_index as usize];
+        let full = sync_path::local_path(&root.local_path, relative_path, self.charset());
+        let is_dir = match tokio::fs::symlink_metadata(&full).await {
+            Ok(m) => m.is_dir(),
+            Err(_) => state::get_by_path(&self.pool, root_index, relative_path)
+                .await?
+                .is_some_and(|e| e.entry_type == "folder"),
+        };
+        let verdict = PathFilter::new(root, side).verdict(relative_path, is_dir);
+        if verdict != Verdict::Sync {
+            tracing::debug!(path = %relative_path, ?verdict, "filtered, skipping targeted sync");
+        }
+        Ok(verdict == Verdict::Sync)
     }
 
     // ── Targeted (per-file) sync ────────────────────────────────────
@@ -1050,6 +1142,13 @@ impl SyncEngine {
     ) -> Result<SyncOutcome> {
         let root = &self.config.sync[root_index as usize];
         let base_path = &root.local_path;
+
+        if !self
+            .targeted_path_allowed(root_index, Side::Local, relative_path)
+            .await?
+        {
+            return Ok(SyncOutcome::default());
+        }
 
         // --- Vanished-root safety gate: never propagate a targeted deletion
         // when the whole root has vanished. First rm -rf event trips + suspends;
@@ -1159,6 +1258,13 @@ impl SyncEngine {
                 }
             }
         };
+
+        if !self
+            .targeted_path_allowed(root_index, Side::Remote, &relative_path)
+            .await?
+        {
+            return Ok(SyncOutcome::default());
+        }
 
         tracing::info!(path = %relative_path, event_type = %event.event_type, "targeted remote sync");
 
@@ -2144,6 +2250,116 @@ mod guard_tests {
             .await
             .unwrap();
         assert_eq!(got, "alert");
+    }
+
+    /// Engine over a real temp root; Box calls fail with "Not authenticated".
+    fn targeted_engine(
+        root: &Path,
+        tokens: &Path,
+        include: &[&str],
+        exclude: &[&str],
+        pool: sqlx::SqlitePool,
+    ) -> SyncEngine {
+        let mut cfg = crate::config::auth_only_config();
+        cfg.sync.push(crate::config::SyncRoot {
+            local_path: root.to_path_buf(),
+            box_folder_id: "123".into(),
+            exclude: exclude.iter().map(|s| s.to_string()).collect(),
+            remote_trash_path: None,
+            remote_trash_days: None,
+            include: include.iter().map(|s| s.to_string()).collect(),
+            filter_file: None,
+        });
+        offline_engine_with(pool, tokens, cfg)
+    }
+
+    #[tokio::test]
+    async fn targeted_local_change_skips_excluded_file() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        tokio::fs::write(root.path().join("keep.txt"), b"k")
+            .await
+            .unwrap();
+        tokio::fs::write(root.path().join("x.tmp"), b"x")
+            .await
+            .unwrap();
+        let pool = mem_pool().await;
+        let engine = targeted_engine(root.path(), tokens.path(), &["*"], &["*.tmp"], pool);
+        let out = engine.sync_local_change(0, "x.tmp").await;
+        assert!(out.is_ok(), "excluded file must not reach Box: {out:?}");
+    }
+
+    #[tokio::test]
+    async fn targeted_local_change_skips_file_in_excluded_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        tokio::fs::write(root.path().join("keep.txt"), b"k")
+            .await
+            .unwrap();
+        tokio::fs::create_dir_all(root.path().join("build/deep"))
+            .await
+            .unwrap();
+        tokio::fs::write(root.path().join("build/deep/x.o"), b"x")
+            .await
+            .unwrap();
+        let engine = targeted_engine(
+            root.path(),
+            tokens.path(),
+            &["*"],
+            &["build"],
+            mem_pool().await,
+        );
+        assert!(engine.sync_local_change(0, "build/deep/x.o").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn targeted_remote_change_skips_excluded_file() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        let engine = targeted_engine(
+            root.path(),
+            tokens.path(),
+            &["*"],
+            &["*.tmp"],
+            mem_pool().await,
+        );
+        let ev = super::RemoteEvent {
+            event_type: "ITEM_UPLOAD".into(),
+            box_id: Some("99".into()),
+            name: Some("x.tmp".into()),
+            parent_id: Some("123".into()),
+        };
+        assert!(engine.sync_remote_change(0, &ev).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn targeted_pass_through_folder_event_does_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        tokio::fs::create_dir(root.path().join("a")).await.unwrap();
+        tokio::fs::write(root.path().join("a/notes.txt"), b"n")
+            .await
+            .unwrap();
+        let engine = targeted_engine(
+            root.path(),
+            tokens.path(),
+            &["**/*.pdf"],
+            &[],
+            mem_pool().await,
+        );
+        assert!(engine.sync_local_change(0, "a").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn top_level_parent_is_sync_root_without_box_call() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        let engine = targeted_engine(root.path(), tokens.path(), &["*"], &[], mem_pool().await);
+        let got = engine
+            .resolve_parent_id("top.txt", 0, &std::collections::HashMap::new())
+            .await
+            .unwrap();
+        assert_eq!(got, "123");
     }
 
     #[tokio::test]

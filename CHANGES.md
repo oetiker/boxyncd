@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- A file matching `exclude` was still uploaded to Box when it was saved while boxyncd was running, and downloaded when it changed on Box. Such files now stay out of the sync in both cases. A file saved in a folder that does not exist on Box yet now creates that folder on Box instead of failing with `Cannot resolve parent Box folder ID`.
 - A `remote_trash_path` with more than one folder level, such as `.trash/sub`, was synced to Box. It is now excluded like a single-level trash folder.
 - `00-BOXYNCD-ALERT.txt`, `boxyncd status` and the log told users to run `boxyncd resume` even when the daemon runs with `-c <config>`, so the command looked at the wrong config. These hints now include the `-c` option the daemon was started with.
 - When the network was not up yet, the log showed `could not upload alert file to Box` and the alert never reached Box. boxyncd now tries again on each sync pass until the Box copy is in place.
