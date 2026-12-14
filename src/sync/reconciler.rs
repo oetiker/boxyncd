@@ -764,7 +764,13 @@ mod tests {
         );
         // An empty new folder still goes to Box.
         assert_eq!(local_paths(&local), ["new"]);
-        assert!(reconcile(&local, &remote, &[]).len() == 1);
+        assert_eq!(
+            reconcile(&local, &remote, &[]),
+            [SyncAction::CreateRemoteDir {
+                relative_path: "new".into(),
+                parent_id: String::new()
+            }]
+        );
     }
 
     #[test]

@@ -1614,7 +1614,10 @@ impl SyncEngine {
     /// (to the trash when `remote_trash_path` is set) only if its content
     /// still equals the last synced state; a folder goes only if it is empty.
     /// Last, `rel` itself is removed if it is empty. A kept file keeps its DB
-    /// entry; a kept folder loses it, as it no longer exists on Box.
+    /// entry; a kept folder loses it, as it no longer exists on Box, unless a
+    /// synced file below it could not be deleted: then the folder stays
+    /// tracked so the next sync retries the delete instead of creating the
+    /// folder on Box again.
     pub(crate) async fn delete_local_dir(
         &self,
         root_index: i64,
@@ -1623,9 +1626,11 @@ impl SyncEngine {
     ) -> Result<()> {
         let trash_base = self.config.sync[root_index as usize].resolved_remote_trash_path();
         let entries = state::get_all_for_root(&self.pool, root_index).await?;
+        let mut failed: Vec<String> = Vec::new();
         for entry in tracked_below(entries, rel) {
             let result = if entry.entry_type == "folder" {
-                self.remove_local_folder(base_path, &entry.relative_path, Some(&entry))
+                let retry = failed_below(&failed, &entry.relative_path);
+                self.remove_local_folder(base_path, &entry.relative_path, Some(&entry), retry)
                     .await
             } else {
                 self.remove_local_file(base_path, &entry, trash_base.as_deref())
@@ -1633,20 +1638,24 @@ impl SyncEngine {
             };
             if let Err(e) = result {
                 tracing::warn!(path = %entry.relative_path, error = format!("{e:#}"), "kept: could not delete locally");
+                failed.push(entry.relative_path.clone());
             }
         }
         let folder = state::get_by_path(&self.pool, root_index, rel).await?;
-        self.remove_local_folder(base_path, rel, folder.as_ref())
+        let retry = failed_below(&failed, rel);
+        self.remove_local_folder(base_path, rel, folder.as_ref(), retry)
             .await
     }
 
     /// Remove one local folder if it is empty. A missing or non-empty folder
-    /// only loses its DB entry.
+    /// only loses its DB entry; with `retry` (a synced file below it could
+    /// not be deleted) a non-empty folder keeps it.
     async fn remove_local_folder(
         &self,
         base_path: &Path,
         rel: &str,
         entry: Option<&SyncEntry>,
+        retry: bool,
     ) -> Result<()> {
         let full_path = sync_path::local_path(base_path, rel, self.charset());
         match tokio::fs::symlink_metadata(&full_path).await {
@@ -1663,6 +1672,10 @@ impl SyncEngine {
             }
             Ok(_) => match tokio::fs::remove_dir(&full_path).await {
                 Ok(()) => tracing::info!(path = %rel, "deleted local folder"),
+                Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty && retry => {
+                    tracing::info!(path = %rel, "folder kept: a synced file in it could not be deleted");
+                    return Ok(());
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
                     // The folder is gone on Box, so it is no longer tracked:
                     // the next sync neither retries the delete nor uses its
@@ -1743,19 +1756,25 @@ impl SyncEngine {
         box_id: &str,
     ) -> Result<SyncOutcome> {
         let mut outcome = SyncOutcome::default();
+        let mut failed: Vec<String> = Vec::new();
         let folder = state::get_by_box_id(&self.pool, root_index, box_id).await?;
         if let Some(folder) = &folder {
             let base_path = &self.config.sync[root_index as usize].local_path;
             let entries = state::get_all_for_root(&self.pool, root_index).await?;
             for entry in tracked_below(entries, &folder.relative_path) {
-                match self.delete_remote_entry(base_path, &entry).await {
+                let retry = failed_below(&failed, &entry.relative_path);
+                match self.delete_remote_entry(base_path, &entry, retry).await {
                     Ok(deleted) => outcome.modified_remote |= deleted,
                     Err(e) => {
                         tracing::warn!(path = %entry.relative_path, error = format!("{e:#}"), "kept: could not delete on Box");
+                        failed.push(entry.relative_path.clone());
                     }
                 }
             }
         }
+        let retry = folder
+            .as_ref()
+            .is_some_and(|f| failed_below(&failed, &f.relative_path));
 
         let path = folder.as_ref().map_or(box_id, |f| f.relative_path.as_str());
         tracing::info!(path = %path, box_id = %box_id, "deleting folder on Box");
@@ -1763,16 +1782,18 @@ impl SyncEngine {
             Ok(()) => outcome.modified_remote = true,
             Err(e) => match classify_delete_error(&e) {
                 DeleteFailure::NotFound => tracing::debug!(path = %path, "already gone on Box"),
+                DeleteFailure::NotEmpty if retry => {
+                    tracing::info!(path = %path, "folder kept on Box: a synced file in it could not be deleted");
+                    return Ok(outcome);
+                }
                 DeleteFailure::NotEmpty => {
                     // No longer tracked: the next sync does not retry, and
                     // unsynced files alone do not bring the folder back locally.
                     tracing::info!(path = %path, "folder kept on Box: it holds files boxyncd does not sync");
                 }
-                DeleteFailure::Modified => {
-                    tracing::info!(path = %path, "folder kept on Box: it changed since the last sync");
-                    return Ok(outcome);
-                }
-                DeleteFailure::Other => return Err(e),
+                // A folder delete carries no If-Match, so Box never answers
+                // it with an etag mismatch.
+                DeleteFailure::Modified | DeleteFailure::Other => return Err(e),
             },
         }
         if let Some(folder) = &folder {
@@ -1782,8 +1803,14 @@ impl SyncEngine {
     }
 
     /// Delete one tracked item below a locally deleted folder on Box.
-    /// Returns whether Box was changed.
-    async fn delete_remote_entry(&self, base_path: &Path, entry: &SyncEntry) -> Result<bool> {
+    /// Returns whether Box was changed. With `retry` (a synced file below a
+    /// folder could not be deleted) a non-empty folder keeps its DB entry.
+    async fn delete_remote_entry(
+        &self,
+        base_path: &Path,
+        entry: &SyncEntry,
+        retry: bool,
+    ) -> Result<bool> {
         let rel = &entry.relative_path;
         let full_path = sync_path::local_path(base_path, rel, self.charset());
         if tokio::fs::symlink_metadata(&full_path).await.is_ok() {
@@ -1808,6 +1835,10 @@ impl SyncEngine {
             Ok(()) => true,
             Err(e) => match classify_delete_error(&e) {
                 DeleteFailure::NotFound => false,
+                DeleteFailure::NotEmpty if retry => {
+                    tracing::info!(path = %rel, "folder kept on Box: a synced file in it could not be deleted");
+                    return Ok(false);
+                }
                 DeleteFailure::NotEmpty => {
                     tracing::info!(path = %rel, "folder kept on Box: it holds files boxyncd does not sync");
                     false
@@ -2069,6 +2100,14 @@ pub(crate) fn classify_delete_error(e: &anyhow::Error) -> DeleteFailure {
     } else {
         DeleteFailure::Other
     }
+}
+
+/// Whether one of the `failed` paths lies below folder `rel`.
+fn failed_below(failed: &[String], rel: &str) -> bool {
+    failed.iter().any(|p| {
+        p.strip_prefix(rel)
+            .is_some_and(|rest| rest.starts_with('/'))
+    })
 }
 
 /// The entries strictly below folder `rel`, deepest first.
@@ -2939,15 +2978,45 @@ mod guard_tests {
         let engine = targeted_engine(base, tokens.path(), &["*"], &[], pool.clone());
 
         engine.delete_local_dir(0, base, "d").await.unwrap();
+        assert!(state::get_by_path(&pool, 0, "d").await.unwrap().is_none());
 
-        // "fd" was deleted on Box. The parent must be created anew (which
-        // needs Box, so offline it fails), never resolved to "fd".
-        let parent = engine
+        // "fd" was deleted on Box. The parent is created anew on Box; offline
+        // that Box call is what fails.
+        let err = engine
             .resolve_parent_id("d/t.txt", 0, &std::collections::HashMap::new())
-            .await;
+            .await
+            .expect_err("the parent must be created on Box, not resolved to \"fd\"");
         assert!(
-            !matches!(parent.as_deref(), Ok("fd")),
-            "upload would target the deleted folder"
+            format!("{err:#}").contains("Not authenticated"),
+            "expected the Box call to fail: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_folder_delete_keeps_entry_when_a_synced_file_could_not_go() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        let base = root.path();
+        let pool = tracked_folder(base, b"t", None).await;
+        let engine = targeted_engine(base, tokens.path(), &["*"], &[], pool.clone());
+        // A read-only folder: the unchanged t.txt cannot be deleted.
+        let d = base.join("d");
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let result = engine.delete_local_dir(0, base, "d").await;
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        result.unwrap();
+
+        assert!(base.join("d/t.txt").exists());
+        // The delete is retried on the next sync, so the folder stays tracked
+        // and is not re-created on Box as a new, empty folder.
+        assert!(state::get_by_path(&pool, 0, "d").await.unwrap().is_some());
+        assert!(
+            state::get_by_path(&pool, 0, "d/t.txt")
+                .await
+                .unwrap()
+                .is_some()
         );
     }
 
