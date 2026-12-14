@@ -4,6 +4,9 @@
 
 ### New
 
+- A `[[sync]]` root can set `filter_file`, the name of a file in the shared folder where its users list what syncs with `INC` and `EXC` lines. boxyncd writes a report next to it that shows how much data the rules select, and the root syncs nothing until the key from the report is added to the file as a `CNF` line. A key from a report older than 7 days is refused.
+- `[[sync]]` roots take `include` patterns, default `["*"]`. A path syncs if it matches an `include` pattern and no `exclude` pattern.
+- `boxyncd status` shows `filter: ACTIVE (key …, confirmed …)` or `filter: WAITING for confirmation in <path>` for each root with a `filter_file`, and `boxyncd sync-now` processes the filter files first.
 - Local file names that are not valid UTF-8 (for example Latin-1 names on an old Samba share) now sync to Box under their UTF-8 form, and the local file keeps its name. Before, such a file never uploaded and the log repeated `Cannot open … No such file or directory` on every sync. The new `general.legacy_filename_charset` setting selects `latin1` (default), `iso-8859-15` or `windows-1252`.
 
 ### Changed
@@ -14,7 +17,8 @@
 
 ### Fixed
 
-- A file matching `exclude` was still uploaded to Box when it was saved while boxyncd was running, and downloaded when it changed on Box. Such files now stay out of the sync in both cases. A file saved in a folder that does not exist on Box yet now creates that folder on Box instead of failing with `Cannot resolve parent Box folder ID`.
+- A file matching `exclude` was still uploaded to Box when it was saved while boxyncd was running, and downloaded when it changed on Box. Such files now stay out of the sync in both cases.
+- A file saved in a folder that does not exist on Box yet failed with `Cannot resolve parent Box folder ID`. boxyncd now creates the folder on Box first.
 - A `remote_trash_path` with more than one folder level, such as `.trash/sub`, was synced to Box. It is now excluded like a single-level trash folder.
 - `00-BOXYNCD-ALERT.txt`, `boxyncd status` and the log told users to run `boxyncd resume` even when the daemon runs with `-c <config>`, so the command looked at the wrong config. These hints now include the `-c` option the daemon was started with.
 - When the network was not up yet, the log showed `could not upload alert file to Box` and the alert never reached Box. boxyncd now tries again on each sync pass until the Box copy is in place.

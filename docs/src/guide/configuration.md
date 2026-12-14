@@ -20,6 +20,7 @@ max_concurrent_transfers = 4
 [[sync]]
 local_path = "/home/user/BoxSync"
 box_folder_id = "0"
+include = ["*"]
 exclude = ["*.tmp", ".git", "node_modules"]
 remote_trash_path = ".trash"
 remote_trash_days = 30
@@ -45,7 +46,9 @@ Each `[[sync]]` block maps a local directory to a Box folder:
 
 - `local_path` - Absolute path to local directory
 - `box_folder_id` - Box folder ID (`"0"` for account root)
+- `include` - Glob patterns for the paths to sync (default `["*"]`, everything). A path is synced if it matches an `include` pattern and no `exclude` pattern.
 - `exclude` - Glob patterns for files to ignore
+- `filter_file` - File below `local_path` in which the users of the folder choose what syncs (optional, see below)
 - `remote_trash_path` - Directory for trashed files (optional, see below)
 - `remote_trash_days` - Days to keep trashed files before permanent deletion (default: 30)
 
@@ -53,7 +56,7 @@ You can define multiple sync roots to sync different folder pairs.
 
 ### Patterns
 
-`exclude` patterns are matched against the path relative to the sync folder, with `/` as separator.
+`include` and `exclude` patterns are matched against the path relative to the sync folder, with `/` as separator.
 
 - A pattern without `/` matches at any depth, like `**/<pattern>`. A pattern with a `/` in it is anchored at the top of the sync folder. A leading `/` anchors too and is not part of the name; a trailing `/` is ignored.
 - `*` and `?` match within one path segment and never cross a `/`.
@@ -69,6 +72,30 @@ Examples:
 | `**/node_modules/**` | the same, written out |
 | `/build` | `build` at the top of the sync folder only |
 | `*.tmp` | every file ending in `.tmp`, at any depth |
+
+### Filter file
+
+`filter_file` names a file below `local_path`, for example `filter_file = "boxyncd-filter.txt"`. The path must be relative and must not leave `local_path`; boxyncd refuses a config with an absolute path or a `..`.
+
+```toml
+[[sync]]
+local_path = "/share/sales"
+box_folder_id = "123456789"
+filter_file = "boxyncd-filter.txt"
+```
+
+- boxyncd creates the file from a template when it is missing, with the owner and group of the folder it sits in.
+- boxyncd writes a report next to it, named like the filter file with `-report` before the extension (`boxyncd-filter-report.txt`).
+- The root syncs nothing until the users of the folder have confirmed rules with the key from the report. `boxyncd status` shows `filter: WAITING for confirmation` until then.
+- The `include` and `exclude` patterns of `config.toml` are the outer limit. The filter file can only narrow them.
+- The filter file, the report and `00-BOXYNCD-ALERT.txt` never sync.
+- Paths that the filter leaves stop syncing. Nothing is deleted on Box or locally.
+
+Changing `local_path` or `filter_file` of a root drops its confirmed rules, and the root waits for a new confirmation.
+
+**Warning:** removing `filter_file` from the config makes the root sync by the `config.toml` patterns alone, with no report. The rules the users confirmed are dropped. Everything the patterns allow, including the folders the filter had left out, syncs on the next run.
+
+See [Letting share users choose what syncs](usage.md#letting-share-users-choose-what-syncs) for the file format and the confirmation steps.
 
 ### Local Trash Bin
 
