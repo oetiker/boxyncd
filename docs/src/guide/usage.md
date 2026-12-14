@@ -83,11 +83,13 @@ disk/mount point isn't available — boxyncd refuses to treat that as "delete
 everything on Box". Instead it **suspends** that sync root:
 
 - Syncing pauses for that root only; other configured roots keep syncing normally.
-- A `00-BOXYNCD-ALERT.txt` breadcrumb is written to the Box folder, and into
-  the local folder if that folder still exists. boxyncd never re-creates a
-  missing folder, since a folder created on an unmounted mount point blocks
-  the later mount. If the folder is missing, the alert goes to the log.
+- A `00-BOXYNCD-ALERT.txt` breadcrumb is written to the Box folder and the
+  alert goes to the log.
 - `boxyncd status` shows the root as `SUSPENDED (vanished local folder)`.
+- A local copy of the alert is written only into a folder that still holds
+  files of its own. A folder that is empty or missing gets no local copy, and
+  boxyncd never re-creates a missing folder: a folder created on an unmounted
+  mount point blocks the later mount.
 
 Once suspended, no further deletions are sent to Box, and neither recovery
 command below can delete Box content — you always get to choose how to

@@ -20,15 +20,15 @@
 
 - While a sync root was suspended or its file system was not mounted, a change to a synced file on Box could delete that file or folder on Box, or create folders in the empty mount point. Changes reported by Box now get the same check as local changes: a suspended root ignores them, and a root whose folder is empty or missing is suspended.
 - When the file system of a sync folder was unmounted, or the folder deleted, while boxyncd ran, the root was suspended only at the next periodic full sync, and once the folder was back boxyncd saw no local changes in it until restarted. boxyncd now syncs that root at once, which suspends it, and watches the folder again after the next full sync that finds files in it.
-- When Box refused to delete a file or folder with a 409 answer, boxyncd treated it as deleted, dropped it from its records and downloaded it again on the next sync. The item now stays in the records and the log shows the message from Box.
+- A file or folder deleted on this computer came back from Box on the next sync when Box had refused the delete with a 409 answer. boxyncd now keeps such an item in its records and the log shows the message from Box.
 - A file matching `exclude` was still uploaded to Box when it was saved while boxyncd was running, and downloaded when it changed on Box. Such files now stay out of the sync in both cases.
 - A file saved in a folder that does not exist on Box yet failed with `Cannot resolve parent Box folder ID`. boxyncd now creates the folder on Box first.
 - A `remote_trash_path` with more than one folder level, such as `.trash/sub`, was synced to Box. It is now excluded like a single-level trash folder.
 - `00-BOXYNCD-ALERT.txt`, `boxyncd status` and the log told users to run `boxyncd resume` even when the daemon runs with `-c <config>`, so the command looked at the wrong config. These hints now include the `-c` option the daemon was started with.
 - When the network was not up yet, the log showed `could not upload alert file to Box` and the alert never reached Box. boxyncd now tries again on each sync pass until the Box copy is in place.
-- A suspended sync root whose folder had vanished was re-created to hold `00-BOXYNCD-ALERT.txt`. On a mount point whose file system was not mounted, that new folder made the later mount fail. boxyncd now writes the local alert only into an existing folder that holds files of its own and otherwise logs it, so an empty mount point stays empty; the copy of the alert on Box is uploaded in either case.
+- A suspended sync root whose folder had vanished was re-created to hold `00-BOXYNCD-ALERT.txt`, and on a mount point whose file system was not mounted that new folder made the later mount fail. A root suspended because its folder is empty or missing now gets the alert on Box, in the log and in `boxyncd status` only. A local copy of the alert is written only into a folder that still holds files of its own.
 - Reading a file or listing a folder in a sync folder, for example when Samba served it to a client, made boxyncd log `targeted local sync` for paths nobody had changed and check each one against its records. Reads and folder listings are now ignored; a file opened for writing and closed unchanged still gets a quick check.
-- When many files changed at once and the system dropped change notifications, boxyncd missed those changes until the next periodic full sync. It now logs `local watcher lost events, running a full sync` and syncs the affected folder at once.
+- When many files changed at once and the system dropped change notifications, boxyncd missed those changes until the next periodic full sync. It now logs `local watcher lost events, running a full sync` and syncs the whole `[[sync]]` root at once.
 
 ## 0.8.0 - 2026-07-23
 
