@@ -1,6 +1,9 @@
 # boxyncd Makefile
 # Build software and documentation
 
+MAN_NAME = boxyncd
+include build/man.mk
+
 .PHONY: all build release debug run clean docs docs-dev check fmt lint test help
 
 # Default target

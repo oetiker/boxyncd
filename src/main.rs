@@ -17,7 +17,7 @@ mod util;
 #[command(
     name = "boxyncd",
     version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("BUILD_DATE"), ")"),
-    about = "Bidirectional Box.com file sync daemon for Linux"
+    about = "Bidirectional Box.com file sync daemon"
 )]
 struct Cli {
     /// Path to config file [default: ~/.config/boxyncd/config.toml]
