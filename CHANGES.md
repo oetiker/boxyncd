@@ -4,11 +4,17 @@
 
 ### New
 
+### Changed
+
+### Fixed
+
+## 0.10.0 - 2026-12-15
+
+### New
+
 - boxyncd installs from `.deb` and `.rpm` packages in the oposs package registry on gitea.oetiker.ch, from Homebrew (`brew tap oposs/boxyncd`) and with `mise use -g github:oposs/boxyncd`. The README lists the commands.
 - Releases carry archives for macOS on Intel and Apple Silicon. On macOS, `boxyncd service install`, `uninstall`, `status` and `log` stop with `boxyncd service is not supported on macos`; start `boxyncd start` from your own service manager there.
 - `man boxyncd` shows the manual; the archives and packages carry it.
-
-### Changed
 
 ### Fixed
 
