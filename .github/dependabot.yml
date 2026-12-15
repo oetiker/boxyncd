@@ -1,5 +1,5 @@
 version: 2
-# repo-infra: dependabot v4
+# repo-infra: dependabot v5
 #
 # Purpose: Keep the pinned GitHub Actions and the dependencies of the
 #   repository's own code current.
@@ -13,7 +13,9 @@ version: 2
 #   entry reads directory /. When the "dependabot" key of
 #   .github/repo-infra.json lists directories for its ecosystem, as in
 #   {"cargo": ["/tools/gen"]}, it reads directories instead: / first, then
-#   the listed ones in their order.
+#   the listed ones in their order. The key may also name an ecosystem no CI
+#   piece builds, as in {"pub": ["/"]}; its entry covers the listed
+#   directories only.
 updates:
   - package-ecosystem: github-actions
     directory: /
