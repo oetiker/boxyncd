@@ -12,6 +12,9 @@
 
 ### Fixed
 
+- boxyncd uses rustls 0.23.49. The rustls versions before it could accept TLS 1.3 handshake messages across encryption levels, show TLS secrets in debug logs, allocate up to 1 GiB on a crafted certificate, and drop the post-quantum key share after a forged server answer.
+- On a build made on macOS with `SOURCE_DATE_EPOCH` set, `boxyncd --version` showed an empty build date. The build date is now the same on every system and is given in UTC.
+
 ## 0.9.0 - 2026-12-14
 
 ### New
